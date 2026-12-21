@@ -17,6 +17,7 @@ static NSString * const kDefaultFontSize   = @"DefaultFontSize";
 static NSString * const kDefaultFixedSize  = @"DefaultFixedFontSize";
 static NSString * const kMinimumFontSize   = @"MinimumFontSize";
 static NSString * const kLoadsImages       = @"LoadsImagesAutomatically";
+static NSString * const kAutoplayPolicy    = @"AutoplayPolicy";
 
 /* identifier -> WebPreferences, so the same identifier is the same object. */
 static NSMutableDictionary *sByIdentifier = nil;
@@ -55,6 +56,7 @@ static NSMutableDictionary *sByIdentifier = nil;
     /* Defaults matching WebKit's own. */
     [_values setObject:[NSNumber numberWithBool:YES] forKey:kJavaScriptEnabled];
     [_values setObject:[NSNumber numberWithBool:YES] forKey:kLoadsImages];
+    [_values setObject:[NSNumber numberWithInt:WebAutoplayAllowed] forKey:kAutoplayPolicy];
     [_values setObject:@"Sans" forKey:kStandardFont];
     [_values setObject:@"Serif" forKey:kSerifFont];
     [_values setObject:@"Sans" forKey:kSansSerifFont];
@@ -138,5 +140,8 @@ static NSMutableDictionary *sByIdentifier = nil;
 
 - (void)setLoadsImagesAutomatically:(BOOL)flag { [self _set:[NSNumber numberWithBool:flag] forKey:kLoadsImages]; }
 - (BOOL)loadsImagesAutomatically { return [[_values objectForKey:kLoadsImages] boolValue]; }
+
+- (void)setAutoplayPolicy:(WebAutoplayPolicy)policy { [self _set:[NSNumber numberWithInt:policy] forKey:kAutoplayPolicy]; }
+- (WebAutoplayPolicy)autoplayPolicy { return (WebAutoplayPolicy)[[_values objectForKey:kAutoplayPolicy] intValue]; }
 
 @end

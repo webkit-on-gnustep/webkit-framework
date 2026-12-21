@@ -33,6 +33,8 @@ main(void)
 	Class classes[] = {
 		[WebView class], [WebFrame class], [WebPreferences class],
 		[WebBackForwardList class], [WebDataSource class], [WebDownload class],
+		[WebCertificate class], [WebDataStore class],
+		[WebUserScript class], [WebUserContentController class],
 	};
 	unsigned i;
 

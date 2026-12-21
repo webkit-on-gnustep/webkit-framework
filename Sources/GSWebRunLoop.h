@@ -10,8 +10,9 @@
  * We therefore drive GLib's loop from inside NSRunLoop rather than running it
  * on a thread of its own.
  *
- * v1 is timer-driven (simple, obviously correct). The fd-driven version using
- * GNUstep's -addEvent:type:watcher:forMode: is planned; see GNUSTEP_WEBKIT_PLAN.md.
+ * GLib's descriptors are watched by NSRunLoop (-addEvent:type:watcher:forMode:),
+ * so input from WebKit is handled as it arrives; a timer meets GLib's
+ * timeouts, which have none.
  */
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>

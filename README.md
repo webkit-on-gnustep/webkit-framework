@@ -19,7 +19,9 @@ Needs:
   use GCC and can't build it.
 - An engine SDK from [webkit-engine](https://github.com/webkit-on-gnustep/webkit-engine)
   installed into a GNUstep domain (`gmake install` there), and what it leaves
-  to the OS for building against it: pkg-config and xkbcommon's headers.
+  to the OS for building against it: pkg-config and the headers of
+  xkbcommon, cairo, libX11, libxcb and libXrender (the last four draw a
+  frame into a window; see `GSWebDMABuf.m`).
 
 With `GNUstep.sh` sourced:
 
@@ -44,6 +46,11 @@ application.
 |---|---|
 | `Sources/WebView.{h,m}` | The `NSView`. Owns a `WebKitWebView` on a headless `WPEDisplay`, turns each rendered frame into an `NSBitmapImageRep`, and turns `NSEvent`s into `WPEEvent`s. |
 | `Sources/GSWebRunLoop.{h,m}` | Runs GLib's default main context from `NSRunLoop`. |
+| `Sources/GSWebDMABuf.{h,m}` | Frames WebKit draws on the GPU (dma-bufs) go into the X server through DRI3 without a copy. WebKit sends them only when the engine was built with GBM; otherwise frames come in shared memory, which is drawn from WebKit's buffer as it is. |
+| `Sources/GSWebProcessExtension.c` | Loaded into every web process: adds the headers an application asks for (`+additionalRequestHeaders`) to each request. Installed in `WebProcessExtensions`, next to libWebKit. |
+| `Sources/WebUserContent.{h,m}` | User scripts, script message handlers and content rule lists (ad and tracker blocking). |
+| `Sources/WebDataStore.{h,m}`, `WebCertificate.{h,m}` | Cookies and website data; a page's certificate. |
+| `Sources/GSWebNotification.{h,m}` | Page notifications. |
 | `Sources/WebFrame.{h,m}` | The main frame (WPE has no per-frame objects for applications). |
 | `Sources/WebPreferences.{h,m}` | Settings, shared by identifier. |
 | `Sources/WebBackForwardList.{h,m}`, `WebDataSource`, `WebDownload` | As in Apple's API. |

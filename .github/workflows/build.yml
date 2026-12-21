@@ -32,55 +32,117 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build in FreeBSD ${{ matrix.release }}
         uses: vmactions/freebsd-vm@v1
+        env:
+          SDK_PLATFORM: freebsd15-amd64
+          PLUGIN_CPU: x86_64
         with:
           release: ${{ matrix.release }}
           usesh: true
           copyback: false
+          envs: 'SDK_PLATFORM PLUGIN_CPU'
           prepare: |
-            env ASSUME_ALWAYS_YES=yes pkg install -q gnustep-make gnustep-base gnustep-gui gnustep-back gmake git pkgconf mesa-libs libdrm libepoxy fontconfig freetype2 expat png libxkbcommon gettext-runtime
+            env ASSUME_ALWAYS_YES=yes pkg install -q gnustep-make gnustep-base gnustep-gui gnustep-back gmake git pkgconf mesa-libs mesa-dri libdrm libepoxy fontconfig freetype2 expat png libxkbcommon gettext-runtime cairo libX11 libxcb libXrender xorg-vfbserver dejavu
+          run: sh ci/freebsd-build.sh
+
+  # FreeBSD on arm64, the architecture of NextBSD's Raspberry Pi images:
+  # in an amd64 VM, with an aarch64 root file system run by qemu-user and the
+  # VM's own clang compiling for it (ci/freebsd-arm64-xtools.sh).
+  freebsd-arm64:
+    name: FreeBSD 15.2 (arm64, native compiler in a chroot)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build in an arm64 chroot of FreeBSD 15.2
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: '15.2'
+          usesh: true
+          copyback: false
+          prepare: |
+            env ASSUME_ALWAYS_YES=yes pkg install -q git
           run: |
-            # vmactions runs this with -u; GNUstep.sh reads unset variables.
-            set -e +u
-            freebsd-version -ku
-            here=$PWD
-            . /usr/local/GNUstep/System/Library/Makefiles/GNUstep.sh
-            # The engine SDK, checked, and installed as webkit-engine installs it.
-            mkdir -p /tmp/sdk && cd /tmp/sdk
-            base=https://github.com/webkit-on-gnustep/webkit-engine/releases/download/continuous
-            fetch -q "$base/webkit-engine-freebsd15-amd64.tar.zst" "$base/webkit-engine-freebsd15-amd64.tar.zst.sha256"
-            sha256 -c "$(cut -d' ' -f1 webkit-engine-freebsd15-amd64.tar.zst.sha256)" webkit-engine-freebsd15-amd64.tar.zst
-            git clone -q --depth 1 https://github.com/webkit-on-gnustep/webkit-engine.git /tmp/webkit-engine
-            cd /tmp/webkit-engine
-            SDK=/tmp/sdk/webkit-engine-freebsd15-amd64.tar.zst gmake
-            # First as Software.app installs: the engine into a staging
-            # folder, then the framework built against it there, linked to
-            # the folder the engine will be in.
-            gmake install GNUSTEP_INSTALLATION_DOMAIN=LOCAL DESTDIR=/tmp/stage
-            cd "$here"
-            gmake GNUSTEP_INSTALLATION_DOMAIN=LOCAL DESTDIR=/tmp/stage
-            libs=$(gnustep-config --variable=GNUSTEP_LOCAL_LIBRARIES)
-            rp=$(find . -name 'libWebKit.so*' -type f | head -1 | xargs readelf -d | grep RUNPATH)
-            echo "staged build: $rp"
-            # Relative to libWebKit only: no staging folder, and no path that
-            # climbs to / to name the domain's folder (a server's /Local is a
-            # client's /Network).
-            case $rp in *'$ORIGIN'*) ;; *) echo "staged build: RUNPATH isn't relative to \$ORIGIN"; exit 1 ;; esac
-            case $rp in */tmp/stage*) echo "staged build: RUNPATH names the staging folder"; exit 1 ;; esac
-            case $rp in *"$libs"*) echo "staged build: RUNPATH names $libs"; exit 1 ;; esac
-            gmake clean
-            cd /tmp/webkit-engine
-            gmake install GNUSTEP_INSTALLATION_DOMAIN=LOCAL
-            # The framework, then an application's view of it.
-            cd "$here"
-            gmake
-            gmake install GNUSTEP_INSTALLATION_DOMAIN=LOCAL
-            cd tests
-            gmake
-            ./obj/link-check
-            # A system's plugin folder (Library/WebKit/GStreamer) is searched.
-            mkdir -p "$(gnustep-config --variable=GNUSTEP_LOCAL_LIBRARY)/WebKit/GStreamer"
-            ./obj/link-check
-            # With a folder for this computer's architecture in it (as NextBSD's
-            # Software.app installs plugins for both), that one is searched instead.
-            mkdir -p "$(gnustep-config --variable=GNUSTEP_LOCAL_LIBRARY)/WebKit/GStreamer/x86_64-freebsd"
-            ./obj/link-check
+            set -e
+            export FREEBSD_RELEASE=15.2
+            sh ci/freebsd-arm64-xtools.sh setup gnustep-make gnustep-base gnustep-gui gnustep-back gmake git pkgconf mesa-libs mesa-dri libdrm libepoxy fontconfig freetype2 expat png libxkbcommon gettext-runtime cairo libX11 libxcb libXrender xorg-vfbserver dejavu
+            sh ci/freebsd-arm64-xtools.sh put "$PWD" /work/webkit-framework
+            printf 'cd /work/webkit-framework && NO_RENDER=1 SDK_PLATFORM=freebsd15-arm64 PLUGIN_CPU=aarch64 sh ci/freebsd-build.sh\n' > /tmp/step.sh
+            sh ci/freebsd-arm64-xtools.sh run /tmp/step.sh
+
+  # Debian, where Gershwin's GNUstep (clang and libobjc2) is built from
+  # source with gershwin-developer: the first run of a week takes a while,
+  # the rest restore /System from the cache.
+  debian:
+    name: Debian 13 (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04, sdk: linux-amd64 }
+          - { arch: arm64, runner: ubuntu-24.04-arm, sdk: linux-arm64 }
+    container:
+      image: debian:13
+      options: --privileged --init
+    steps:
+      - name: Packages
+        run: |
+          apt-get update
+          apt-get -y install --no-install-recommends git ca-certificates curl zstd tar xz-utils \
+            sudo make clang pkg-config xvfb xauth libcairo2-dev libx11-dev libx11-xcb-dev \
+            libxcb1-dev libxcb-dri3-dev libxrender-dev libxkbcommon-dev
+
+      - uses: actions/checkout@v4
+
+      - name: Packages the engine SDK leaves to the OS
+        run: |
+          git clone -q --depth 1 https://github.com/webkit-on-gnustep/webkit-engine.git /tmp/webkit-engine
+          sh /tmp/webkit-engine/scripts/install-test-deps.sh
+
+      - name: Week
+        id: week
+        run: echo "week=$(date +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Gershwin's GNUstep, from the cache
+        id: gnustep
+        uses: actions/cache@v4
+        with:
+          path: |
+            /System
+            /Local
+          key: gershwin-corelibs-debian13-${{ matrix.arch }}-${{ steps.week.outputs.week }}
+
+      # The packages GNUstep needs at run time are the container's, not the
+      # cache's: install them every time.
+      - name: Gershwin's host packages
+        run: |
+          git clone -q --depth 1 https://github.com/gershwin-desktop/gershwin-developer.git /Developer
+          cd /Developer
+          ./Library/Scripts/bootstrap.sh
+
+      - name: Gershwin's GNUstep, built
+        if: steps.gnustep.outputs.cache-hit != 'true'
+        run: |
+          cd /Developer
+          ./Library/Scripts/checkout.sh
+          make corelibs
+
+      - name: Engine SDK
+        run: |
+          set -e +u
+          . /System/Library/Makefiles/GNUstep.sh
+          cd /tmp/webkit-engine
+          gmake
+          gmake install GNUSTEP_INSTALLATION_DOMAIN=LOCAL
+
+      - name: Framework
+        run: |
+          set -e +u
+          . /System/Library/Makefiles/GNUstep.sh
+          gmake
+          gmake install GNUSTEP_INSTALLATION_DOMAIN=LOCAL
+          cd tests
+          gmake
+          ./obj/link-check
+          timeout 180 xvfb-run -a -s "-screen 0 1280x1024x24" ./obj/render-check

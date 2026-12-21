@@ -16,22 +16,30 @@ include $(GNUSTEP_MAKEFILES)/common.make
 FRAMEWORK_NAME = WebKit
 WebKit_CURRENT_VERSION_NAME = 0
 WebKit_OBJC_FILES = \
+	Sources/GSWebDMABuf.m \
+	Sources/GSWebNotification.m \
 	Sources/GSWebRunLoop.m \
 	Sources/WebBackForwardList.m \
+	Sources/WebCertificate.m \
 	Sources/WebDataSource.m \
+	Sources/WebDataStore.m \
 	Sources/WebDownload.m \
 	Sources/WebFrame.m \
 	Sources/WebPreferences.m \
+	Sources/WebUserContent.m \
 	Sources/WebView.m
 WebKit_HEADER_FILES_DIR = Sources
 WebKit_HEADER_FILES = \
 	WebKit.h \
 	WebView.h \
 	WebBackForwardList.h \
+	WebCertificate.h \
 	WebDataSource.h \
+	WebDataStore.h \
 	WebDownload.h \
 	WebFrame.h \
-	WebPreferences.h
+	WebPreferences.h \
+	WebUserContent.h
 
 # WebView's API takes blocks, as Apple's does: clang only (GNUstep built
 # with clang and libobjc2, as on FreeBSD, NextBSD and Gershwin; Debian's
@@ -110,7 +118,43 @@ ENGINE_RUNPATHS = $(sort $(foreach d,$(WEBKIT_LIB_DIRS),$(foreach e,$(ENGINE_LIB
 ENGINE_RUNPATH_FLAGS = $(foreach r,$(ENGINE_RUNPATHS),-Wl$(comma)-rpath$(comma)'$(r)')
 ENGINE_LIBS_NO_RUNPATH = $(filter-out -Wl$(comma)-rpath$(comma)%,$(ENGINE_LIBS))
 
-WebKit_OBJCFLAGS += $(ENGINE_CFLAGS)
-WebKit_LIBRARIES_DEPEND_UPON += $(ENGINE_RUNPATH_FLAGS) $(ENGINE_LIBS_NO_RUNPATH) $(GUI_LIBS) $(FND_LIBS) $(OBJC_LIBS) $(SYSTEM_LIBS)
+# What the view needs of the system besides the engine: cairo, which paints a
+# frame as the GNUstep backend does, and Xlib, XCB and DRI3, through which a
+# frame the GPU drew goes into the X server without a copy (GSWebDMABuf.m).
+WRAPPER_PC = cairo cairo-xlib-xrender x11-xcb xcb-dri3 xrender
+WRAPPER_CFLAGS := $(shell pkg-config --cflags $(WRAPPER_PC) 2>/dev/null)
+WRAPPER_LIBS := $(shell pkg-config --libs $(WRAPPER_PC) 2>/dev/null)
+ifneq ($(ENGINE_NEEDED),)
+ifeq ($(WRAPPER_LIBS),)
+$(error pkg-config does not know all of $(WRAPPER_PC): install the headers of cairo, libX11, libxcb and libXrender)
+endif
+endif
+
+WebKit_OBJCFLAGS += $(ENGINE_CFLAGS) $(WRAPPER_CFLAGS)
+# dladdr, to find the web process extension next to libWebKit: in libc on the
+# BSDs, in libdl before glibc 2.34.
+WEBKIT_DL_LIBS = $(if $(filter Linux,$(shell uname -s)),-ldl)
+
+WebKit_LIBRARIES_DEPEND_UPON += $(WEBKIT_DL_LIBS) $(ENGINE_RUNPATH_FLAGS) $(ENGINE_LIBS_NO_RUNPATH) $(WRAPPER_LIBS) $(GUI_LIBS) $(FND_LIBS) $(OBJC_LIBS) $(SYSTEM_LIBS)
 
 include $(GNUSTEP_MAKEFILES)/framework.make
+
+# The web process extension WebKit loads into every web process (it adds
+# the headers an application asks for to each request). WebView finds it in
+# WebProcessExtensions next to libWebKit, so it goes into each folder
+# libWebKit is installed in. Its symbols come from the web process; nothing
+# is linked in.
+WEBKIT_EXTENSION = $(CURDIR)/obj/WebProcessExtensions/libGSWebProcessExtension.so
+
+after-all:: $(WEBKIT_EXTENSION)
+
+$(WEBKIT_EXTENSION): Sources/GSWebProcessExtension.c
+	mkdir -p $(dir $@)
+	$(CC) -shared -fPIC -o $@ $< $(ENGINE_CFLAGS)
+
+after-install::
+	for d in '$(DESTDIR)$(WEBKIT_VERSION_DIR)' $(if $(WEBKIT_ARCH_DIR),'$(DESTDIR)$(WEBKIT_VERSION_DIR)/$(WEBKIT_ARCH_DIR)'); do \
+	  if [ -e "$$d/libWebKit.so" ]; then \
+	    mkdir -p "$$d/WebProcessExtensions" && cp -p '$(WEBKIT_EXTENSION)' "$$d/WebProcessExtensions/" || exit 1; \
+	  fi; \
+	done

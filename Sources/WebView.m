@@ -3,17 +3,30 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+/* dladdr is glibc's GNU extension; the BSDs declare it anyway. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
+#include <dlfcn.h>
+
 #import "WebView.h"
 #import "GSWebRunLoop.h"
 #import "WebFrameInternal.h"
 #import "WebBackForwardListInternal.h"
 #import "WebPreferences.h"
+#import "WebCertificateInternal.h"
 #import "WebDownloadInternal.h"
+#import "GSWebNotification.h"
+#import "WebUserContentInternal.h"
+#import "GSWebDMABuf.h"
 
 #include <wpe/webkit.h>
 #include <wpe/wpe-platform.h>
 #include <wpe/headless/wpe-headless.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
+#include <cairo/cairo.h>
+#include <objc/runtime.h>
+#include <dlfcn.h>
 
 NSString * const WebViewProgressStartedNotification  = @"WebViewProgressStartedNotification";
 NSString * const WebViewProgressFinishedNotification = @"WebViewProgressFinishedNotification";
@@ -23,8 +36,14 @@ typedef struct GSWebViewImpl {
     WPEDisplay      *display;
     WebKitWebView   *webView;
     BOOL             relatedPending;      /* made for window.open(), not yet handed to WebKit */
+    BOOL             isPrivate;           /* uses sPrivateSession */
+    NSInteger        optionChosen;        /* in the open <select> list; -1 for none */
+    WebKitColorChooserRequest *colorRequest;   /* the <input type=color> being chosen */
     WPEView         *wpeView;
-    NSBitmapImageRep *rep;      /* current frame, RGBA premultiplied */
+    cairo_surface_t *frame;     /* current frame: ARGB32 copy, or a dma-buf's pixmap */
+    WPEBuffer       *frameBuffer; /* the dma-buf frame is, kept while shown */
+    int              frameWidth, frameHeight;
+    double           deviceScale;   /* what WebKit was last told; 0 before the first time */
     WebView         *owner;     /* unretained back-pointer */
     id               frameLoadDelegate;  /* unretained, per AppKit convention */
     WebFrame        *mainFrame;
@@ -33,54 +52,187 @@ typedef struct GSWebViewImpl {
     NSString        *groupName;
     id               uiDelegate;          /* unretained, per AppKit convention */
     id               downloadDelegate;    /* unretained, per AppKit convention */
+    id               policyDelegate;      /* unretained, per AppKit convention */
     NSMutableArray  *downloads;           /* the ones still running */
+    BOOL             insecureContent;     /* since the last load started */
+    BOOL             fullScreen;          /* the page is in full screen */
+    NSImage         *icon;                /* the page's favicon */
+    WebUserContentController *userContent;
 } GSWebViewImpl;
 
 #define IMPL ((GSWebViewImpl *)_impl)
 
-/* ---- SHM buffer -> NSBitmapImageRep ------------------------------------
- * WPE hands us premultiplied ARGB8888 little-endian, i.e. B,G,R,A in memory.
- * NSBitmapImageRep wants R,G,B,A, so swap the red and blue channels.
- * Stride may exceed width*4, so copy row by row.
+/* ---- SHM buffer -> frame ----------------------------------------------
+ * WPE hands us premultiplied ARGB8888 little-endian, which is what cairo's
+ * ARGB32 is on a little-endian machine: rows are copied as they are and the
+ * frame is painted with cairo directly. Going through an NSBitmapImageRep
+ * meant swapping red and blue here and swapping them back in the backend for
+ * every pixel drawn, which kept a small machine busy while scrolling.
  */
-static NSBitmapImageRep *repFromSHM(WPEBufferSHM *shm, int w, int h)
+#if G_BYTE_ORDER != G_LITTLE_ENDIAN
+#error "WPE's ARGB8888 is cairo's ARGB32 only on little-endian machines"
+#endif
+
+static cairo_surface_t *newFrameSurface(int w, int h)
+{
+    return cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+}
+
+/* Copies rectangle r of the buffer into the frame. */
+static BOOL copyFromSHM(WPEBufferSHM *shm, cairo_surface_t *frame, WPERectangle r)
 {
     GBytes *bytes = wpe_buffer_shm_get_data(shm);
-    if (!bytes)
-        return nil;
     gsize srcLen = 0;
-    const unsigned char *src = (const unsigned char *)g_bytes_get_data(bytes, &srcLen);
+    const unsigned char *src = bytes ? (const unsigned char *)g_bytes_get_data(bytes, &srcLen) : NULL;
     guint stride = wpe_buffer_shm_get_stride(shm);
+    int h = cairo_image_surface_get_height(frame);
+    int dstStride = cairo_image_surface_get_stride(frame);
+    unsigned char *dst;
+
     if (!src || (gsize)stride * h > srcLen)
-        return nil;
-
-    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
-        initWithBitmapDataPlanes:NULL
-                      pixelsWide:w
-                      pixelsHigh:h
-                   bitsPerSample:8
-                 samplesPerPixel:4
-                        hasAlpha:YES
-                        isPlanar:NO
-                  colorSpaceName:NSDeviceRGBColorSpace
-                     bytesPerRow:w * 4
-                    bitsPerPixel:32];
-    if (!rep)
-        return nil;
-
-    unsigned char *dst = [rep bitmapData];
-    for (int y = 0; y < h; y++) {
-        const unsigned char *s = src + (size_t)y * stride;
-        unsigned char *d = dst + (size_t)y * w * 4;
-        for (int x = 0; x < w; x++) {
-            d[0] = s[2];  /* R <- R (BGRA byte 2) */
-            d[1] = s[1];  /* G */
-            d[2] = s[0];  /* B <- B (BGRA byte 0) */
-            d[3] = s[3];  /* A */
-            s += 4; d += 4;
-        }
+        return NO;
+    cairo_surface_flush(frame);
+    dst = cairo_image_surface_get_data(frame);
+    for (int y = r.y; y < r.y + r.height; y++) {
+        memcpy(dst + (size_t)y * dstStride + (size_t)r.x * 4,
+               src + (size_t)y * stride + (size_t)r.x * 4, (size_t)r.width * 4);
     }
-    return rep;
+    cairo_surface_mark_dirty_rectangle(frame, r.x, r.y, r.width, r.height);
+    return YES;
+}
+
+/* The bounding box of the pixels in which the buffer differs from the
+ * frame on screen; NO when none does. For frames WebKit sends without
+ * damage: a composited animation (a pulsing dot on Wikipedia) recomposites
+ * the page sixty times a second without telling what moved, and copying and
+ * drawing the whole view for it kept a small machine busy. Comparing costs
+ * one pass over the frame; drawing it would cost several. */
+static BOOL changedRectFromSHM(WPEBufferSHM *shm, cairo_surface_t *frame, WPERectangle *changed)
+{
+    GBytes *bytes = wpe_buffer_shm_get_data(shm);
+    gsize srcLen = 0;
+    const unsigned char *src = bytes ? (const unsigned char *)g_bytes_get_data(bytes, &srcLen) : NULL;
+    guint stride = wpe_buffer_shm_get_stride(shm);
+    int w = cairo_image_surface_get_width(frame), h = cairo_image_surface_get_height(frame);
+    int dstStride = cairo_image_surface_get_stride(frame);
+    const unsigned char *dst;
+    int top = -1, bottom = -1, left = w, right = -1;
+
+    if (!src || (gsize)stride * h > srcLen) {
+        /* Unreadable: the whole frame, as without this check. */
+        *changed = (WPERectangle){0, 0, w, h};
+        return YES;
+    }
+    cairo_surface_flush(frame);
+    dst = cairo_image_surface_get_data(frame);
+    for (int y = 0; y < h; y++) {
+        const uint32_t *s = (const uint32_t *)(src + (size_t)y * stride);
+        const uint32_t *d = (const uint32_t *)(dst + (size_t)y * dstStride);
+        int x = 0, last = w - 1;
+
+        while (x < w && s[x] == d[x]) {
+            x++;
+        }
+        if (x == w) {
+            continue;
+        }
+        /* From the right, only as far as what is known to change. */
+        while (last > MAX(x, right) && s[last] == d[last]) {
+            last--;
+        }
+        if (top < 0) {
+            top = y;
+        }
+        bottom = y;
+        left = MIN(left, x);
+        right = MAX(right, last);
+    }
+    if (top < 0) {
+        return NO;
+    }
+    *changed = (WPERectangle){left, top, right - left + 1, bottom - top + 1};
+    return YES;
+}
+
+/* Takes over surface; keeps buffer, when the frame is one of WebKit's, for
+ * as long as it is shown: its pixmap goes with it. */
+static void setFrame(GSWebViewImpl *impl, cairo_surface_t *surface, WPEBuffer *buffer, int w, int h)
+{
+    if (buffer) {
+        g_object_ref(buffer);
+    }
+    if (impl->frame) {
+        cairo_surface_destroy(impl->frame);
+    }
+    if (impl->frameBuffer) {
+        g_object_unref(impl->frameBuffer);
+    }
+    impl->frame = surface;
+    impl->frameBuffer = buffer;
+    impl->frameWidth = w;
+    impl->frameHeight = h;
+}
+
+/* The cairo context the backend draws the current view with, or NULL when
+ * the current context is not a cairo one (a PostScript print job). The
+ * backend has no public accessor for it: its graphics state keeps it in the
+ * public ivar _ct. */
+@interface NSGraphicsContext (GSWebBackendGState)
+- (id)currentGState;
+@end
+
+static cairo_t *currentCairo(NSGraphicsContext *ctx)
+{
+    if (![ctx respondsToSelector:@selector(currentGState)]) {
+        return NULL;
+    }
+    id gstate = [ctx currentGState];
+    Ivar ct = gstate ? class_getInstanceVariable(object_getClass(gstate), "_ct") : NULL;
+    if (!ct) {
+        return NULL;
+    }
+    return *(cairo_t **)((char *)gstate + ivar_getOffset(ct));
+}
+
+/* ---- What changed in a frame ----
+ * A page that animates a few pixels (a blinking cursor, a meter) still
+ * sends whole frames, many a second; converting and drawing all of each
+ * made Browser and the X server busy enough on a small machine to starve a
+ * page's audio. WebKit tells the view which rectangles changed, but only
+ * through the view class's render_buffer, not the buffer-rendered signal:
+ * the class's method is wrapped to keep them for -_bufferRendered:. */
+
+static GQuark damageQuark(void)
+{
+    static GQuark quark;
+    if (!quark)
+        quark = g_quark_from_static_string("gs-webview-damage");
+    return quark;
+}
+
+static gboolean (*classRenderBuffer)(WPEView *, WPEBuffer *, const WPERectangle *, guint, GError **);
+
+static gboolean renderBufferKeepingDamage(WPEView *view, WPEBuffer *buffer,
+                                          const WPERectangle *damage, guint count, GError **error)
+{
+    /* None given means the whole frame. */
+    GArray *rects = NULL;
+    if (count) {
+        rects = g_array_sized_new(FALSE, FALSE, sizeof(WPERectangle), count);
+        g_array_append_vals(rects, damage, count);
+    }
+    g_object_set_qdata_full(G_OBJECT(view), damageQuark(), rects,
+                            (GDestroyNotify)g_array_unref);
+    return classRenderBuffer(view, buffer, damage, count, error);
+}
+
+static void keepDamageOf(WPEView *view)
+{
+    WPEViewClass *viewClass = WPE_VIEW_GET_CLASS(view);
+    if (viewClass->render_buffer != renderBufferKeepingDamage) {
+        classRenderBuffer = viewClass->render_buffer;
+        viewClass->render_buffer = renderBufferKeepingDamage;
+    }
 }
 
 /* ---- Cookie storage ----------------------------------------------------
@@ -124,6 +276,79 @@ static void setUpPersistentCookieStorage(void)
         WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
 }
 
+/* What every use of the network session needs first; WebDataStore uses it
+ * too, as it may be asked before any view exists. */
+static void setUpWebProcessExtension(void);
+
+void GSWebSetUpNetworkSession(void);
+void GSWebSetUpNetworkSession(void)
+{
+    static BOOL done;
+
+    [GSWebRunLoop start];
+    setUpPersistentCookieStorage();
+    /* Kept with the cookies; off in WebKit until asked for. */
+    if (!done) {
+        done = YES;
+        setUpWebProcessExtension();
+        webkit_website_data_manager_set_favicons_enabled(
+            webkit_network_session_get_website_data_manager(webkit_network_session_get_default()), TRUE);
+    }
+}
+
+/* Shared by every view: WebKit's tracking prevention belongs to the network
+ * session, which all views of the application use. */
+static BOOL sPreventsCrossSiteTracking;
+static BOOL sBlocksThirdPartyCookies;
+static NSDictionary *sRequestHeaders;
+
+static GVariant *requestHeadersVariant(void)
+{
+    GVariantBuilder builder;
+    NSEnumerator *e = [sRequestHeaders keyEnumerator];
+    NSString *name;
+
+    g_variant_builder_init(&builder, G_VARIANT_TYPE("a{ss}"));
+    while ((name = [e nextObject])) {
+        g_variant_builder_add(&builder, "{ss}", [name UTF8String],
+                              [[sRequestHeaders objectForKey:name] UTF8String]);
+    }
+    return g_variant_builder_end(&builder);
+}
+
+/* The web process extension (GSWebProcessExtension.c) is installed next to
+ * this library, in WebProcessExtensions. */
+static void setUpWebProcessExtension(void)
+{
+    Dl_info info;
+    NSString *dir;
+
+    if (!dladdr((void *)setUpWebProcessExtension, &info) || !info.dli_fname) {
+        [NSException raise:NSInternalInconsistencyException
+                    format:@"WebView: cannot find the WebKit library's own path"];
+    }
+    /* The library may have been loaded through a link to it. */
+    dir = [[[[NSString stringWithUTF8String:info.dli_fname] stringByResolvingSymlinksInPath]
+              stringByDeletingLastPathComponent]
+              stringByAppendingPathComponent:@"WebProcessExtensions"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:
+            [dir stringByAppendingPathComponent:@"libGSWebProcessExtension.so"]]) {
+        [NSException raise:NSInternalInconsistencyException
+                    format:@"WebView: the web process extension is missing from %@", dir];
+    }
+    webkit_web_context_set_web_process_extensions_directory(webkit_web_context_get_default(),
+                                                            [dir fileSystemRepresentation]);
+    webkit_web_context_set_web_process_extensions_initialization_user_data(
+        webkit_web_context_get_default(), requestHeadersVariant());
+}
+
+static void applyCookiePolicy(WebKitNetworkSession *session)
+{
+    webkit_cookie_manager_set_accept_policy(webkit_network_session_get_cookie_manager(session),
+        sBlocksThirdPartyCookies ? WEBKIT_COOKIE_POLICY_ACCEPT_NO_THIRD_PARTY
+                                 : WEBKIT_COOKIE_POLICY_ACCEPT_ALWAYS);
+}
+
 /* Private methods, declared so the C callbacks below can reference them. */
 @interface WebView (GSPrivate)
 - (void)_setUpWebView;
@@ -133,11 +358,35 @@ static void setUpPersistentCookieStorage(void)
 - (void)_readyToShow;
 - (void)_close;
 - (void)_bufferRendered:(void *)bufferPtr;
+- (void)_concatFlipForHeight:(CGFloat)height atY:(CGFloat)y;
 - (void)_loadChanged:(int)event;
 - (void)_loadFailed:(const char *)uri message:(const char *)msg code:(NSInteger)code;
 - (void)_titleChanged;
 - (void)_locationChangedWithinPage;
-- (BOOL)_allowMediaCaptureFromURI:(const char *)uri audio:(BOOL)audio video:(BOOL)video;
+- (BOOL)_decidePermissions:(WebPermissions)permissions request:(WebKitPermissionRequest *)request;
+- (void)_askPermission:(NSArray *)question;
+- (BOOL)_decideStorageAccess:(WebKitPermissionRequest *)request;
+- (void)_askStorageAccess:(NSArray *)question;
+- (BOOL)_scriptDialog:(WebKitScriptDialog *)dialog;
+- (void)_showOptionMenu:(NSArray *)question;
+- (void)_optionChosen:(id)sender;
+- (void)_runColorChooser:(NSValue *)value;
+- (void)_colorChosen:(id)sender;
+- (void)_colorPanelWillClose:(NSNotification *)note;
+- (void)_endColorChooser:(BOOL)finish;
+- (BOOL)_fileChooser:(WebKitFileChooserRequest *)request;
+- (BOOL)_authenticate:(WebKitAuthenticationRequest *)request;
+- (BOOL)_failedWithCertificate:(GTlsCertificate *)certificate errors:(GTlsCertificateFlags)errors
+                        forURI:(const char *)uri;
+- (void)_noteInsecureContent;
+- (void)_iconsChanged:(WebKitImageList *)icons;
+- (BOOL)_decideNavigation:(WebKitPolicyDecision *)decision;
+- (void)_askPolicyDelegate:(NSArray *)question;
+- (void)_webProcessTerminated:(NSNumber *)reason;
+- (void)_responsivenessChanged:(NSNumber *)responsive;
+- (void)_captureStateChanged;
+- (void)_audioStateChanged;
+- (void)_fullScreenChanged:(NSNumber *)on;
 - (void)_progressChanged;
 - (void)_downloadStarted:(WebDownload *)download;
 - (NSString *)_destinationForDownload:(WebDownload *)download suggestedFilename:(NSString *)name;
@@ -145,6 +394,126 @@ static void setUpPersistentCookieStorage(void)
 - (void)_downloadFinished:(WebDownload *)download;
 - (void)_download:(WebDownload *)download failedWithError:(NSError *)error;
 @end
+
+NSString *const WebActionNavigationTypeKey = @"WebActionNavigationTypeKey";
+NSString *const WebActionModifierFlagsKey = @"WebActionModifierFlagsKey";
+NSString *const WebActionButtonNumberKey = @"WebActionButtonNumberKey";
+NSString *const WebActionOriginalURLKey = @"WebActionOriginalURLKey";
+NSString *const WebActionIsUserGestureKey = @"WebActionIsUserGestureKey";
+NSString *const WebActionIsRedirectKey = @"WebActionIsRedirectKey";
+
+/* Holds WebKit's decision until the delegate answers; one that is never
+   answered goes ahead when the listener goes. */
+@interface GSWebPolicyListener : NSObject <WebPolicyDecisionListener>
+{
+    WebKitPolicyDecision *_decision;
+}
+- (id)initWithDecision:(WebKitPolicyDecision *)decision;
+@end
+
+@implementation GSWebPolicyListener
+
+- (id)initWithDecision:(WebKitPolicyDecision *)decision
+{
+    if ((self = [super init])) {
+        _decision = WEBKIT_POLICY_DECISION(g_object_ref(decision));
+    }
+    return self;
+}
+
+- (void)dealloc
+{
+    if (_decision) {
+        webkit_policy_decision_use(_decision);
+        g_object_unref(_decision);
+    }
+    [super dealloc];
+}
+
+- (void)_answer:(void (*)(WebKitPolicyDecision *))answer
+{
+    if (_decision) {
+        answer(_decision);
+        g_object_unref(_decision);
+        _decision = NULL;
+    }
+}
+
+- (void)use      { [self _answer:webkit_policy_decision_use]; }
+- (void)ignore   { [self _answer:webkit_policy_decision_ignore]; }
+- (void)download { [self _answer:webkit_policy_decision_download]; }
+
+@end
+
+/* Holds a permission request until the delegate answers; one never
+   answered is denied when the listener goes. */
+@interface GSWebPermissionListener : NSObject <WebPermissionDecisionListener>
+{
+    WebKitPermissionRequest *_request;
+}
+- (id)initWithRequest:(WebKitPermissionRequest *)request;
+@end
+
+@implementation GSWebPermissionListener
+
+- (id)initWithRequest:(WebKitPermissionRequest *)request
+{
+    if ((self = [super init]))
+        _request = WEBKIT_PERMISSION_REQUEST(g_object_ref(request));
+    return self;
+}
+
+- (void)dealloc
+{
+    [self deny];
+    [super dealloc];
+}
+
+- (void)_answer:(void (*)(WebKitPermissionRequest *))answer
+{
+    if (_request) {
+        answer(_request);
+        g_object_unref(_request);
+        _request = NULL;
+    }
+}
+
+- (void)allow { [self _answer:webkit_permission_request_allow]; }
+- (void)deny  { [self _answer:webkit_permission_request_deny]; }
+
+@end
+
+static NSDictionary *actionInformation(WebKitNavigationAction *action)
+{
+    WebNavigationType type;
+    guint m = webkit_navigation_action_get_modifiers(action);
+    NSUInteger flags = 0;
+    const char *uri = webkit_uri_request_get_uri(webkit_navigation_action_get_request(action));
+
+    switch (webkit_navigation_action_get_navigation_type(action)) {
+    case WEBKIT_NAVIGATION_TYPE_LINK_CLICKED:     type = WebNavigationTypeLinkClicked; break;
+    case WEBKIT_NAVIGATION_TYPE_FORM_SUBMITTED:   type = WebNavigationTypeFormSubmitted; break;
+    case WEBKIT_NAVIGATION_TYPE_BACK_FORWARD:     type = WebNavigationTypeBackForward; break;
+    case WEBKIT_NAVIGATION_TYPE_RELOAD:           type = WebNavigationTypeReload; break;
+    case WEBKIT_NAVIGATION_TYPE_FORM_RESUBMITTED: type = WebNavigationTypeFormResubmitted; break;
+    default:                                      type = WebNavigationTypeOther; break;
+    }
+    if (m & WPE_MODIFIER_KEYBOARD_CONTROL) flags |= NSControlKeyMask;
+    if (m & WPE_MODIFIER_KEYBOARD_SHIFT)   flags |= NSShiftKeyMask;
+    if (m & WPE_MODIFIER_KEYBOARD_ALT)     flags |= NSAlternateKeyMask;
+    if (m & WPE_MODIFIER_KEYBOARD_META)    flags |= NSCommandKeyMask;
+    return [NSDictionary dictionaryWithObjectsAndKeys:
+        [NSNumber numberWithInt:type], WebActionNavigationTypeKey,
+        [NSNumber numberWithUnsignedInteger:flags], WebActionModifierFlagsKey,
+        [NSNumber numberWithUnsignedInt:webkit_navigation_action_get_mouse_button(action)],
+            WebActionButtonNumberKey,
+        [NSURL URLWithString:[NSString stringWithUTF8String:uri ?: ""]], WebActionOriginalURLKey,
+        [NSNumber numberWithBool:webkit_navigation_action_is_user_gesture(action)],
+            WebActionIsUserGestureKey,
+        [NSNumber numberWithBool:webkit_navigation_action_is_redirect(action)],
+            WebActionIsRedirectKey,
+        nil];
+}
 
 /* ---- GObject callbacks ------------------------------------------------- */
 
@@ -176,40 +545,292 @@ static void onLoadFailed(WebKitWebView *v, WebKitLoadEvent e, const char *uri,
 
 /* The address changed. During a load, the load's own callbacks report
  * it; otherwise the page changed it in place (pushState, a fragment). */
-/* Camera, microphone and screen requests (getUserMedia, getDisplayMedia).
- * Others (location, notifications, ...) are left to WebKit's default. */
+/* Camera, microphone, screen and notification requests. Others (location,
+ * device names, ...) are left to WebKit, which denies them. */
 static gboolean onPermissionRequest(WebKitWebView *v, WebKitPermissionRequest *request, gpointer data)
 {
-    if (!WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request))
-        return FALSE;
-    WebKitUserMediaPermissionRequest *media = WEBKIT_USER_MEDIA_PERMISSION_REQUEST(request);
-    if (webkit_user_media_permission_is_for_display_device(media)) {
-        /* The window server asks the user before a single frame. */
-        webkit_permission_request_allow(request);
-        return TRUE;
+    WebPermissions permissions = 0;
+    (void)v;
+    if (WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request)) {
+        WebKitUserMediaPermissionRequest *media = WEBKIT_USER_MEDIA_PERMISSION_REQUEST(request);
+        if (webkit_user_media_permission_is_for_display_device(media)) {
+            /* The window server asks the user before a single frame. */
+            webkit_permission_request_allow(request);
+            return TRUE;
+        }
+        if (webkit_user_media_permission_is_for_video_device(media))
+            permissions |= WebPermissionCamera;
+        if (webkit_user_media_permission_is_for_audio_device(media))
+            permissions |= WebPermissionMicrophone;
+    } else if (WEBKIT_IS_NOTIFICATION_PERMISSION_REQUEST(request)) {
+        permissions = WebPermissionNotifications;
+    } else if (WEBKIT_IS_WEBSITE_DATA_ACCESS_PERMISSION_REQUEST(request)) {
+        return [(WebView *)data _decideStorageAccess:request];
     }
+    if (!permissions)
+        return FALSE;
+    return [(WebView *)data _decidePermissions:permissions request:request];
+}
+
+static gboolean onShowNotification(WebKitWebView *v, WebKitNotification *notification, gpointer data)
+{
+    (void)data;
     const char *uri = webkit_web_view_get_uri(v);
-    BOOL allow = [(WebView *)data _allowMediaCaptureFromURI:uri
-        audio:webkit_user_media_permission_is_for_audio_device(media)
-        video:webkit_user_media_permission_is_for_video_device(media)];
-    if (allow)
-        webkit_permission_request_allow(request);
-    else
-        webkit_permission_request_deny(request);
+    NSString *site = uri ? [[NSURL URLWithString:[NSString stringWithUTF8String:uri]] host] : nil;
+    GSWebShowNotification(notification, site);
     return TRUE;
 }
 
-/* <input type=file>, or a page's own upload button. WebKit's default for WPE
- * is to cancel it. The panel runs from the run loop, not inside this signal,
- * which GLib's loop is delivering. */
-static gboolean onRunFileChooser(WebKitWebView *v, WebKitFileChooserRequest *request, gpointer data)
+/* A <select> asks for its list. WPE leaves showing it to the embedder;
+ * without this the page's drop-down lists never opened. Shown from the run
+ * loop: the menu tracks the mouse in a loop of its own. */
+static gboolean onShowOptionMenu(WebKitWebView *v, WebKitOptionMenu *menu, WebKitRectangle *rect,
+                                 gpointer data)
 {
     (void)v;
-    [(WebView *)data performSelector:@selector(_runFileChooser:)
-                          withObject:[NSValue valueWithPointer:g_object_ref(request)]
+    NSRect frame = NSMakeRect(rect->x, rect->y, rect->width, rect->height);
+    g_object_ref(menu);
+    [(WebView *)data performSelector:@selector(_showOptionMenu:)
+                          withObject:[NSArray arrayWithObjects:
+                                         [NSValue valueWithPointer:menu],
+                                         [NSValue valueWithRect:frame], nil]
                           afterDelay:0];
     return TRUE;
 }
+
+static void onOptionMenuClose(WebKitOptionMenu *menu, gpointer data)
+{
+    (void)data;
+    /* The page took the list away (it removed the <select>, say): a choice
+       made after this would go nowhere. */
+    g_object_set_data(G_OBJECT(menu), "gs-closed", GINT_TO_POINTER(1));
+}
+
+/* The view the shared color panel is choosing for. */
+static WebView *sColorPanelOwner;
+
+/* An <input type=color> asks for a color: the color panel answers. */
+static gboolean onRunColorChooser(WebKitWebView *v, WebKitColorChooserRequest *request, gpointer data)
+{
+    (void)v;
+    g_object_ref(request);
+    [(WebView *)data performSelector:@selector(_runColorChooser:)
+                          withObject:[NSValue valueWithPointer:request]
+                          afterDelay:0];
+    return TRUE;
+}
+
+static void onColorChooserFinished(WebKitColorChooserRequest *request, gpointer data)
+{
+    (void)request;
+    /* The page is done with it (the input went away, say). */
+    [(WebView *)data _endColorChooser:NO];
+}
+
+static gboolean onScriptDialog(WebKitWebView *v, WebKitScriptDialog *dialog, gpointer data)
+{
+    (void)v;
+    return [(WebView *)data _scriptDialog:dialog];
+}
+
+static gboolean onRunFileChooser(WebKitWebView *v, WebKitFileChooserRequest *request, gpointer data)
+{
+    (void)v;
+    return [(WebView *)data _fileChooser:request];
+}
+
+static gboolean onTLSErrors(WebKitWebView *v, const char *uri, GTlsCertificate *certificate,
+                            GTlsCertificateFlags errors, gpointer data)
+{
+    (void)v;
+    return [(WebView *)data _failedWithCertificate:certificate errors:errors forURI:uri];
+}
+
+static void onInsecureContent(WebKitWebView *v, WebKitInsecureContentEvent event, gpointer data)
+{
+    (void)v;
+    (void)event;
+    [(WebView *)data _noteInsecureContent];
+}
+
+/* WebKit has the page's icons, from its database for a site visited
+   before or from the page itself. */
+static void onPageIcons(GObject *o, GParamSpec *p, gpointer data)
+{
+    (void)p;
+    [(WebView *)data _iconsChanged:webkit_web_view_get_page_icons(WEBKIT_WEB_VIEW(o))];
+}
+
+/* WebKit's images hold 32-bit pixels, alpha premultiplied, blue first in
+   memory; AppKit's bitmaps red first. */
+static NSImage *imageFromWebKitImage(WebKitImage *image)
+{
+    int w = webkit_image_get_width(image), h = webkit_image_get_height(image);
+    guint stride = webkit_image_get_stride(image);
+    /* The image's own bytes, not a reference for us to drop. */
+    GBytes *bytes = webkit_image_as_bytes(image);
+    gsize length = 0;
+    const unsigned char *src = g_bytes_get_data(bytes, &length);
+    NSBitmapImageRep *rep;
+    unsigned char *dst;
+    NSImage *result;
+
+    if (w <= 0 || h <= 0 || length < (gsize)stride * h) {
+        return nil;
+    }
+    rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:w pixelsHigh:h
+        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+        colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:w * 4 bitsPerPixel:32];
+    dst = [rep bitmapData];
+    for (int y = 0; y < h; y++) {
+        const unsigned char *s = src + (gsize)y * stride;
+        unsigned char *d = dst + (gsize)y * w * 4;
+        for (int x = 0; x < w; x++, s += 4, d += 4) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+    }
+    result = [[[NSImage alloc] initWithSize:NSMakeSize(w, h)] autorelease];
+    [result addRepresentation:rep];
+    [rep release];
+    return result;
+}
+
+/* Told from the run loop, not from inside WebKit's signal, so the
+   application may load a page into the view at once. */
+static void onWebProcessTerminated(WebKitWebView *v, WebKitWebProcessTerminationReason reason,
+                                   gpointer data)
+{
+    WebProcessTerminationReason r;
+
+    (void)v;
+    switch (reason) {
+    case WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT:
+        r = WebProcessExceededMemoryLimit;
+        break;
+    case WEBKIT_WEB_PROCESS_TERMINATED_BY_API:
+        r = WebProcessTerminatedByApplication;
+        break;
+    default:
+        r = WebProcessCrashed;
+        break;
+    }
+    [(WebView *)data performSelector:@selector(_webProcessTerminated:)
+                          withObject:[NSNumber numberWithInt:r] afterDelay:0];
+}
+
+static void onResponsivenessChanged(GObject *o, GParamSpec *p, gpointer data)
+{
+    (void)p;
+    [(WebView *)data performSelector:@selector(_responsivenessChanged:)
+                          withObject:[NSNumber numberWithBool:
+                              webkit_web_view_get_is_web_process_responsive(WEBKIT_WEB_VIEW(o))]
+                          afterDelay:0];
+}
+
+static void onAudioStateChanged(GObject *o, GParamSpec *p, gpointer data)
+{
+    (void)o;
+    (void)p;
+    [(WebView *)data performSelector:@selector(_audioStateChanged) withObject:nil afterDelay:0];
+}
+
+/* Not handled here, so the view's headless toplevel takes the page to full
+ * screen at once; the window is the application's to change, later, from
+ * the run loop. */
+static gboolean onEnterFullScreen(WebKitWebView *v, gpointer data)
+{
+    (void)v;
+    [(WebView *)data performSelector:@selector(_fullScreenChanged:)
+                          withObject:[NSNumber numberWithBool:YES] afterDelay:0];
+    return FALSE;
+}
+
+static gboolean onLeaveFullScreen(WebKitWebView *v, gpointer data)
+{
+    (void)v;
+    [(WebView *)data performSelector:@selector(_fullScreenChanged:)
+                          withObject:[NSNumber numberWithBool:NO] afterDelay:0];
+    return FALSE;
+}
+
+static void onCaptureStateChanged(GObject *o, GParamSpec *p, gpointer data)
+{
+    (void)o;
+    (void)p;
+    [(WebView *)data performSelector:@selector(_captureStateChanged) withObject:nil afterDelay:0];
+}
+
+static gboolean onAuthenticate(WebKitWebView *v, WebKitAuthenticationRequest *request, gpointer data)
+{
+    (void)v;
+    return [(WebView *)data _authenticate:request];
+}
+
+/* Answers one file chooser request, once; dropped unanswered, it cancels. */
+@interface GSWebOpenPanelListener : NSObject <WebOpenPanelResultListener>
+{
+    WebKitFileChooserRequest *_request;
+}
+- (id)initWithRequest:(WebKitFileChooserRequest *)request;
+- (BOOL)allowsMultipleFiles;
+@end
+
+@implementation GSWebOpenPanelListener
+
+- (id)initWithRequest:(WebKitFileChooserRequest *)request
+{
+    if ((self = [super init]))
+        _request = g_object_ref(request);
+    return self;
+}
+
+- (BOOL)allowsMultipleFiles
+{
+    return _request && webkit_file_chooser_request_get_select_multiple(_request);
+}
+
+- (void)_finish
+{
+    g_object_unref(_request);
+    _request = NULL;
+}
+
+- (void)chooseFilenames:(NSArray *)fileNames
+{
+    if (!_request)
+        return;
+    NSUInteger n = [fileNames count], i;
+    const gchar **files = g_new0(const gchar *, n + 1);
+    for (i = 0; i < n; i++)
+        files[i] = [[fileNames objectAtIndex:i] fileSystemRepresentation];
+    webkit_file_chooser_request_select_files(_request, files);
+    g_free(files);
+    [self _finish];
+}
+
+- (void)chooseFilename:(NSString *)fileName
+{
+    [self chooseFilenames:fileName ? [NSArray arrayWithObject:fileName] : [NSArray array]];
+}
+
+- (void)cancel
+{
+    if (!_request)
+        return;
+    webkit_file_chooser_request_cancel(_request);
+    [self _finish];
+}
+
+- (void)dealloc
+{
+    [self cancel];
+    [super dealloc];
+}
+
+@end
 
 static void onURIChanged(GObject *o, GParamSpec *p, gpointer data)
 {
@@ -264,7 +885,9 @@ static void onProgressChanged(GObject *o, GParamSpec *p, gpointer data)
 static gboolean onDecidePolicy(WebKitWebView *v, WebKitPolicyDecision *decision,
                                WebKitPolicyDecisionType type, gpointer data)
 {
-    (void)v; (void)data;
+    (void)v;
+    if (type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION)
+        return [(WebView *)data _decideNavigation:decision];
     if (type != WEBKIT_POLICY_DECISION_TYPE_RESPONSE)
         return FALSE;
     WebKitResponsePolicyDecision *response = WEBKIT_RESPONSE_POLICY_DECISION(decision);
@@ -563,12 +1186,86 @@ static NSInteger sLastPasteboardCount;
 
 @end
 
+/* ---- Private browsing ----
+ * One session in memory for all private views, so a private window's tabs
+ * and the pages they open share a sign-in, as in other browsers; made with
+ * the first private view and dropped with the last, so the next private
+ * window starts with nothing. */
+static WebKitNetworkSession *sPrivateSession;
+static unsigned sPrivateViews;
+static BOOL sCreatingPrivate;   /* for -_setUpWebView, from the initializer */
+
+static WebKitNetworkSession *retainPrivateSession(void)
+{
+    if (!sPrivateSession) {
+        sPrivateSession = webkit_network_session_new_ephemeral();
+        webkit_network_session_set_itp_enabled(sPrivateSession, sPreventsCrossSiteTracking);
+        applyCookiePolicy(sPrivateSession);
+        g_signal_connect(sPrivateSession, "download-started", G_CALLBACK(onDownloadStarted), NULL);
+    }
+    sPrivateViews++;
+    return sPrivateSession;
+}
+
+static void releasePrivateSession(void)
+{
+    if (--sPrivateViews == 0) {
+        g_object_unref(sPrivateSession);
+        sPrivateSession = NULL;
+    }
+}
+
 @implementation WebView
 
 + (void)initialize
 {
     if (self == [WebView class])
         addDomainPluginFolders();
+}
+
++ (void)setPreventsCrossSiteTracking:(BOOL)flag
+{
+    sPreventsCrossSiteTracking = flag;
+    webkit_network_session_set_itp_enabled(webkit_network_session_get_default(), flag ? TRUE : FALSE);
+    if (sPrivateSession)
+        webkit_network_session_set_itp_enabled(sPrivateSession, flag ? TRUE : FALSE);
+}
+
++ (BOOL)preventsCrossSiteTracking
+{
+    return sPreventsCrossSiteTracking;
+}
+
++ (void)setBlocksThirdPartyCookies:(BOOL)flag
+{
+    sBlocksThirdPartyCookies = flag;
+    GSWebSetUpNetworkSession();
+    applyCookiePolicy(webkit_network_session_get_default());
+    if (sPrivateSession)
+        applyCookiePolicy(sPrivateSession);
+}
+
++ (BOOL)blocksThirdPartyCookies
+{
+    return sBlocksThirdPartyCookies;
+}
+
++ (void)setAdditionalRequestHeaders:(NSDictionary *)headers
+{
+    WebKitWebContext *context = webkit_web_context_get_default();
+
+    ASSIGN(sRequestHeaders, [[headers copy] autorelease]);
+    GSWebSetUpNetworkSession();
+    /* For web processes still to come, and for those already running. */
+    webkit_web_context_set_web_process_extensions_initialization_user_data(context,
+                                                                           requestHeadersVariant());
+    webkit_web_context_send_message_to_all_extensions(context,
+        webkit_user_message_new("GSWebRequestHeaders", requestHeadersVariant()));
+}
+
++ (NSDictionary *)additionalRequestHeaders
+{
+    return sRequestHeaders ? sRequestHeaders : [NSDictionary dictionary];
 }
 
 - (id)initWithFrame:(NSRect)frameRect
@@ -578,6 +1275,22 @@ static NSInteger sLastPasteboardCount;
         return nil;
     [self _setUpWebView];
     return self;
+}
+
+- (id)initWithFrame:(NSRect)frameRect usesPrivateBrowsing:(BOOL)usesPrivateBrowsing
+{
+    self = [super initWithFrame:frameRect];
+    if (!self)
+        return nil;
+    sCreatingPrivate = usesPrivateBrowsing;
+    [self _setUpWebView];
+    sCreatingPrivate = NO;
+    return self;
+}
+
+- (BOOL)usesPrivateBrowsing
+{
+    return IMPL && IMPL->isPrivate;
 }
 
 /* Gorm and Interface Builder archives instantiate the view this way. */
@@ -594,8 +1307,7 @@ static NSInteger sLastPasteboardCount;
 {
     NSRect frameRect = [self frame];
 
-    [GSWebRunLoop start];
-    setUpPersistentCookieStorage();
+    GSWebSetUpNetworkSession();
 
     _impl = calloc(1, sizeof(GSWebViewImpl));
     IMPL->owner = self;
@@ -611,24 +1323,55 @@ static NSInteger sLastPasteboardCount;
         NSLog(@"WebView: failed to create WPE headless display");
         return;
     }
+    GSWebDMABufConfigureDisplay(IMPL->display);
     /* The headless display reports no input devices, so pages would see
      * (pointer: none) and (hover: none). This view is driven by AppKit's
      * mouse and keyboard. */
     wpe_display_set_available_input_devices(IMPL->display,
         (WPEAvailableInputDevices)(WPE_AVAILABLE_INPUT_DEVICE_MOUSE | WPE_AVAILABLE_INPUT_DEVICE_KEYBOARD));
 
+    /* The autoplay policy can only be given when the view is made. */
+    WebKitAutoplayPolicy autoplay;
+    switch ([[self preferences] autoplayPolicy]) {
+    case WebAutoplayAllowedWithoutSound:
+        autoplay = WEBKIT_AUTOPLAY_ALLOW_WITHOUT_SOUND;
+        break;
+    case WebAutoplayDenied:
+        autoplay = WEBKIT_AUTOPLAY_DENY;
+        break;
+    default:
+        autoplay = WEBKIT_AUTOPLAY_ALLOW;
+        break;
+    }
+    WebKitWebsitePolicies *policies = webkit_website_policies_new_with_policies("autoplay", autoplay, NULL);
+    /* A related view gets the opener's session from WebKit. */
+    IMPL->isPrivate = related ? webkit_web_view_get_network_session(related) == sPrivateSession
+                              : sCreatingPrivate;
+    if (IMPL->isPrivate)
+        retainPrivateSession();
     if (related)
         IMPL->webView = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
-                                                    "related-view", related, NULL));
+                                                    "related-view", related,
+                                                    "website-policies", policies, NULL));
+    else if (IMPL->isPrivate)
+        IMPL->webView = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
+                                                    "display", IMPL->display,
+                                                    "network-session", sPrivateSession,
+                                                    "website-policies", policies, NULL));
     else
         IMPL->webView = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
-                                                    "display", IMPL->display, NULL));
+                                                    "display", IMPL->display,
+                                                    "website-policies", policies, NULL));
+    g_object_unref(policies);
     IMPL->relatedPending = related != NULL;
+    IMPL->userContent = [[WebUserContentController alloc]
+        _initWithManager:webkit_web_view_get_user_content_manager(IMPL->webView) webView:self];
     IMPL->wpeView = webkit_web_view_get_wpe_view(IMPL->webView);
     if (!IMPL->wpeView) {
         NSLog(@"WebView: failed to obtain WPEView");
         return;
     }
+    keepDamageOf(IMPL->wpeView);
 
     int w = (int)NSWidth(frameRect), h = (int)NSHeight(frameRect);
     if (w > 0 && h > 0)
@@ -647,8 +1390,22 @@ static NSInteger sLastPasteboardCount;
                      G_CALLBACK(onURIChanged), self);
     g_signal_connect(IMPL->webView, "permission-request",
                      G_CALLBACK(onPermissionRequest), self);
+    g_signal_connect(IMPL->webView, "show-notification",
+                     G_CALLBACK(onShowNotification), self);
+    g_signal_connect(IMPL->webView, "show-option-menu",
+                     G_CALLBACK(onShowOptionMenu), self);
+    g_signal_connect(IMPL->webView, "run-color-chooser",
+                     G_CALLBACK(onRunColorChooser), self);
+    g_signal_connect(IMPL->webView, "script-dialog",
+                     G_CALLBACK(onScriptDialog), self);
     g_signal_connect(IMPL->webView, "run-file-chooser",
                      G_CALLBACK(onRunFileChooser), self);
+    g_signal_connect(IMPL->webView, "authenticate",
+                     G_CALLBACK(onAuthenticate), self);
+    g_signal_connect(IMPL->webView, "load-failed-with-tls-errors",
+                     G_CALLBACK(onTLSErrors), self);
+    g_signal_connect(IMPL->webView, "insecure-content-detected",
+                     G_CALLBACK(onInsecureContent), self);
     g_signal_connect(IMPL->webView, "notify::estimated-load-progress",
                      G_CALLBACK(onProgressChanged), self);
     g_signal_connect(IMPL->webView, "create",
@@ -657,6 +1414,24 @@ static NSInteger sLastPasteboardCount;
                      G_CALLBACK(onReadyToShow), self);
     g_signal_connect(IMPL->webView, "close",
                      G_CALLBACK(onClose), self);
+    g_signal_connect(IMPL->webView, "notify::page-icons",
+                     G_CALLBACK(onPageIcons), self);
+    g_signal_connect(IMPL->webView, "web-process-terminated",
+                     G_CALLBACK(onWebProcessTerminated), self);
+    g_signal_connect(IMPL->webView, "notify::is-web-process-responsive",
+                     G_CALLBACK(onResponsivenessChanged), self);
+    g_signal_connect(IMPL->webView, "notify::is-playing-audio",
+                     G_CALLBACK(onAudioStateChanged), self);
+    g_signal_connect(IMPL->webView, "notify::is-muted",
+                     G_CALLBACK(onAudioStateChanged), self);
+    g_signal_connect(IMPL->webView, "enter-fullscreen",
+                     G_CALLBACK(onEnterFullScreen), self);
+    g_signal_connect(IMPL->webView, "leave-fullscreen",
+                     G_CALLBACK(onLeaveFullScreen), self);
+    g_signal_connect(IMPL->webView, "notify::camera-capture-state",
+                     G_CALLBACK(onCaptureStateChanged), self);
+    g_signal_connect(IMPL->webView, "notify::microphone-capture-state",
+                     G_CALLBACK(onCaptureStateChanged), self);
     g_signal_connect(IMPL->webView, "decide-policy",
                      G_CALLBACK(onDecidePolicy), self);
     g_object_set_data(G_OBJECT(IMPL->webView), "gs-webview", self);
@@ -677,6 +1452,7 @@ static NSInteger sLastPasteboardCount;
 - (void)dealloc
 {
     if (_impl) {
+        [self _endColorChooser:YES];
         if (IMPL->webView) {
             g_signal_handlers_disconnect_by_data(IMPL->webView, self);
             g_object_set_data(G_OBJECT(IMPL->webView), "gs-webview", NULL);
@@ -687,14 +1463,19 @@ static NSInteger sLastPasteboardCount;
         [IMPL->downloads release];
         if (IMPL->wpeView)
             g_signal_handlers_disconnect_by_data(IMPL->wpeView, self);
+        [IMPL->icon release];
         [[NSNotificationCenter defaultCenter] removeObserver:self];
-        [IMPL->rep release];
+        setFrame(IMPL, NULL, NULL, 0, 0);
         [IMPL->mainFrame release];
         [IMPL->backForwardList release];
         [IMPL->preferences release];
         [IMPL->groupName release];
+        [IMPL->userContent _webViewWillGo];
+        [IMPL->userContent release];
         if (IMPL->webView)
             g_object_unref(IMPL->webView);
+        if (IMPL->isPrivate)
+            releasePrivateSession();
         if (IMPL->display)
             g_object_unref(IMPL->display);
         free(_impl);
@@ -708,17 +1489,61 @@ static NSInteger sLastPasteboardCount;
 - (void)_bufferRendered:(void *)bufferPtr
 {
     WPEBuffer *buffer = (WPEBuffer *)bufferPtr;
-    if (!WPE_IS_BUFFER_SHM(buffer)) {
-        NSLog(@"WebView: non-SHM buffer received (DMA-BUF path not implemented)");
+    int w = wpe_buffer_get_width(buffer), h = wpe_buffer_get_height(buffer);
+    GArray *damage = g_object_steal_qdata(G_OBJECT(IMPL->wpeView), damageQuark());
+    WPERectangle whole = {0, 0, w, h};
+    const WPERectangle *rects = &whole;
+    guint count = 1;
+    BOOL shm = WPE_IS_BUFFER_SHM(buffer);
+    /* A new size, or a frame of the other kind, needs the whole frame;
+     * otherwise only what changed. */
+    BOOL whollyNew = !IMPL->frame || IMPL->frameWidth != w || IMPL->frameHeight != h
+                     || shm != (IMPL->frameBuffer == NULL);
+
+    if (WPE_IS_BUFFER_DMA_BUF(buffer)) {
+        /* Shown where WebKit drew it: the buffer holds the whole frame. */
+        cairo_surface_t *surface = GSWebDMABufSurface(WPE_BUFFER_DMA_BUF(buffer));
+        if (!surface) {
+            if (damage) {
+                g_array_unref(damage);
+            }
+            return;
+        }
+        setFrame(IMPL, cairo_surface_reference(surface), buffer, w, h);
+        if (!whollyNew && damage) {
+            rects = (const WPERectangle *)damage->data;
+            count = damage->len;
+        }
+    } else if (!shm) {
+        NSLog(@"WebView: frame of unknown kind %s", G_OBJECT_TYPE_NAME(buffer));
+        if (damage) {
+            g_array_unref(damage);
+        }
+        return;
+    } else if (whollyNew) {
+        setFrame(IMPL, newFrameSurface(w, h), NULL, w, h);
+    } else if (damage) {
+        rects = (const WPERectangle *)damage->data;
+        count = damage->len;
+    } else if (!changedRectFromSHM(WPE_BUFFER_SHM(buffer), IMPL->frame, &whole)) {
         return;
     }
-    int w = wpe_buffer_get_width(buffer), h = wpe_buffer_get_height(buffer);
-    NSBitmapImageRep *rep = repFromSHM(WPE_BUFFER_SHM(buffer), w, h);
-    if (rep) {
-        [IMPL->rep release];
-        IMPL->rep = rep;
-        [self setNeedsDisplay:YES];
+    for (guint i = 0; i < count; i++) {
+        /* Damage is clipped to the frame: WebKit may round outward. */
+        WPERectangle r = rects[i];
+        int x1 = MAX(r.x, 0), y1 = MAX(r.y, 0);
+        int x2 = MIN(r.x + r.width, w), y2 = MIN(r.y + r.height, h);
+        if (x2 <= x1 || y2 <= y1)
+            continue;
+        r.x = x1; r.y = y1; r.width = x2 - x1; r.height = y2 - y1;
+        if (shm && !copyFromSHM(WPE_BUFFER_SHM(buffer), IMPL->frame, r)) {
+            break;
+        }
+        /* The view is flipped: web and view coordinates are the same. */
+        [self setNeedsDisplayInRect:NSMakeRect(r.x, r.y, r.width, r.height)];
     }
+    if (damage)
+        g_array_unref(damage);
     /* NOTE: do NOT call wpe_view_buffer_rendered() here — that function is what
      * *emits* this signal (WPEView.cpp:983), so calling it would recurse until
      * the stack overflows. We are an observer; the headless WPEView already
@@ -730,12 +1555,15 @@ static NSInteger sLastPasteboardCount;
     id d = IMPL->frameLoadDelegate;
     switch (event) {
     case WEBKIT_LOAD_STARTED:
+        IMPL->insecureContent = NO;
         [[NSNotificationCenter defaultCenter]
             postNotificationName:WebViewProgressStartedNotification object:self];
         if ([d respondsToSelector:@selector(webView:didStartProvisionalLoadForFrame:)])
             [d webView:self didStartProvisionalLoadForFrame:[self mainFrame]];
         break;
     case WEBKIT_LOAD_COMMITTED:
+        [IMPL->icon release];
+        IMPL->icon = nil;
         if ([d respondsToSelector:@selector(webView:didCommitLoadForFrame:)])
             [d webView:self didCommitLoadForFrame:[self mainFrame]];
         break;
@@ -763,18 +1591,583 @@ static NSInteger sLastPasteboardCount;
     }
 }
 
-- (BOOL)_allowMediaCaptureFromURI:(const char *)uri audio:(BOOL)audio video:(BOOL)video
+- (BOOL)_decidePermissions:(WebPermissions)permissions request:(WebKitPermissionRequest *)request
 {
-    id d = IMPL->uiDelegate;
-    if (![d respondsToSelector:@selector(webView:shouldAllowMediaCaptureFromOrigin:audio:video:)])
-        return NO;
+    if (![IMPL->uiDelegate respondsToSelector:
+            @selector(webView:decidePermissions:forOrigin:decisionListener:)])
+        return FALSE;   /* WebKit denies it */
     NSString *origin = @"";
+    const char *uri = webkit_web_view_get_uri(IMPL->webView);
     if (uri) {
         NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:uri]];
         origin = [url host] ? [NSString stringWithFormat:@"%@://%@", [url scheme], [url host]]
                             : [NSString stringWithUTF8String:uri];
     }
-    return [d webView:self shouldAllowMediaCaptureFromOrigin:origin audio:audio video:video];
+    GSWebPermissionListener *listener =
+        [[[GSWebPermissionListener alloc] initWithRequest:request] autorelease];
+    /* The delegate may run a panel; it must not from inside WebKit. */
+    [self performSelector:@selector(_askPermission:)
+               withObject:[NSArray arrayWithObjects:[NSNumber numberWithUnsignedInteger:permissions],
+                              origin, listener, nil]
+               afterDelay:0];
+    return TRUE;
+}
+
+- (void)_askPermission:(NSArray *)question
+{
+    id d = IMPL->uiDelegate;
+    if (![d respondsToSelector:@selector(webView:decidePermissions:forOrigin:decisionListener:)])
+        return;   /* the listener denies when it goes */
+    [d webView:self decidePermissions:[[question objectAtIndex:0] unsignedIntegerValue]
+        forOrigin:[question objectAtIndex:1] decisionListener:[question objectAtIndex:2]];
+}
+
+- (BOOL)_decideStorageAccess:(WebKitPermissionRequest *)request
+{
+    WebKitWebsiteDataAccessPermissionRequest *access =
+        WEBKIT_WEBSITE_DATA_ACCESS_PERMISSION_REQUEST(request);
+    const char *domain = webkit_website_data_access_permission_request_get_requesting_domain(access);
+    const char *site = webkit_website_data_access_permission_request_get_current_domain(access);
+
+    if (![IMPL->uiDelegate respondsToSelector:
+            @selector(webView:decideStorageAccessForDomain:onSite:decisionListener:)])
+        return FALSE;   /* WebKit denies it */
+    /* The delegate may run a sheet; it must not from inside WebKit. */
+    [self performSelector:@selector(_askStorageAccess:)
+               withObject:[NSArray arrayWithObjects:
+                              [NSString stringWithUTF8String:domain ? domain : ""],
+                              [NSString stringWithUTF8String:site ? site : ""],
+                              [[[GSWebPermissionListener alloc] initWithRequest:request] autorelease],
+                              nil]
+               afterDelay:0];
+    return TRUE;
+}
+
+- (void)_askStorageAccess:(NSArray *)question
+{
+    id d = IMPL->uiDelegate;
+    if (![d respondsToSelector:@selector(webView:decideStorageAccessForDomain:onSite:decisionListener:)])
+        return;   /* the listener denies when it goes */
+    [d webView:self decideStorageAccessForDomain:[question objectAtIndex:0]
+        onSite:[question objectAtIndex:1] decisionListener:[question objectAtIndex:2]];
+}
+
+static SEL selectorForDialog(WebKitScriptDialogType type)
+{
+    switch (type) {
+    case WEBKIT_SCRIPT_DIALOG_ALERT:
+        return @selector(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:);
+    case WEBKIT_SCRIPT_DIALOG_CONFIRM:
+        return @selector(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:);
+    case WEBKIT_SCRIPT_DIALOG_PROMPT:
+        return @selector(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:);
+    case WEBKIT_SCRIPT_DIALOG_BEFORE_UNLOAD_CONFIRM:
+        return @selector(webView:runBeforeUnloadConfirmPanelWithMessage:initiatedByFrame:);
+    }
+    return NULL;
+}
+
+/* Kept and answered from the run loop: the delegate may run a modal panel,
+ * which must not happen inside WebKit's own signal. */
+/* The list as an AppKit menu under the element, its current choice checked.
+ * Group labels are shown but cannot be chosen. Shown as a context menu: a
+ * pop-up button cell's menu tracks the event that opened it, and by the
+ * time the run loop gets here that event is gone, so it closed at once. */
+- (void)_showOptionMenu:(NSArray *)question
+{
+    WebKitOptionMenu *menu = [[question objectAtIndex:0] pointerValue];
+    NSRect frame = [[question objectAtIndex:1] rectValue];
+    NSMenu *list = [[[NSMenu alloc] initWithTitle:@""] autorelease];
+    guint n = webkit_option_menu_get_n_items(menu), i;
+    NSPoint corner;
+    NSEvent *event;
+
+    g_signal_connect(menu, "close", G_CALLBACK(onOptionMenuClose), NULL);
+    [list setAutoenablesItems:NO];
+    for (i = 0; i < n; i++) {
+        WebKitOptionMenuItem *item = webkit_option_menu_get_item(menu, i);
+        const char *label = webkit_option_menu_item_get_label(item);
+        NSString *title = [NSString stringWithUTF8String:label ? label : ""];
+        NSMenuItem *mi;
+        if (webkit_option_menu_item_is_group_child(item))
+            title = [@"    " stringByAppendingString:title];
+        mi = (NSMenuItem *)[list addItemWithTitle:title action:@selector(_optionChosen:)
+                                    keyEquivalent:@""];
+        [mi setTarget:self];
+        [mi setTag:(NSInteger)i];
+        [mi setEnabled:webkit_option_menu_item_is_enabled(item)
+                       && !webkit_option_menu_item_is_group_label(item)];
+        [mi setState:webkit_option_menu_item_is_selected(item) ? NSOnState : NSOffState];
+    }
+    /* The view is flipped: the element's bottom is its maximum y. */
+    corner = [self convertPoint:NSMakePoint(NSMinX(frame), NSMaxY(frame)) toView:nil];
+    event = [NSEvent mouseEventWithType:NSLeftMouseDown location:corner modifierFlags:0
+                              timestamp:[[NSProcessInfo processInfo] systemUptime]
+                           windowNumber:[[self window] windowNumber] context:nil
+                            eventNumber:0 clickCount:1 pressure:1.0];
+    IMPL->optionChosen = -1;
+    [NSMenu popUpContextMenu:list withEvent:event forView:self];
+    if (!g_object_get_data(G_OBJECT(menu), "gs-closed")) {
+        if (IMPL->optionChosen >= 0)
+            webkit_option_menu_activate_item(menu, (guint)IMPL->optionChosen);
+        else
+            webkit_option_menu_close(menu);
+    }
+    g_signal_handlers_disconnect_by_func(menu, onOptionMenuClose, NULL);
+    g_object_unref(menu);
+}
+
+- (void)_optionChosen:(id)sender
+{
+    IMPL->optionChosen = [sender tag];
+}
+
+/* The shared color panel shows the input's color and hands every change to
+ * the page as it is made, as other browsers do; closing the panel ends the
+ * choice. One input at a time: a new one ends the last. */
+- (void)_runColorChooser:(NSValue *)value
+{
+    WebKitColorChooserRequest *request = [value pointerValue];
+    NSColorPanel *panel = [NSColorPanel sharedColorPanel];
+    WebKitColor c;
+
+    [self _endColorChooser:YES];
+    IMPL->colorRequest = request;   /* the reference taken for the run loop */
+    g_signal_connect(request, "finished", G_CALLBACK(onColorChooserFinished), self);
+    webkit_color_chooser_request_get_color(request, &c);
+    [panel setShowsAlpha:webkit_color_chooser_request_get_supports_alpha(request)];
+    [panel setColor:[NSColor colorWithCalibratedRed:c.red green:c.green blue:c.blue alpha:c.alpha]];
+    sColorPanelOwner = self;
+    [panel setTarget:self];
+    [panel setAction:@selector(_colorChosen:)];
+    [panel setContinuous:YES];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(_colorPanelWillClose:)
+                                                 name:NSWindowWillCloseNotification
+                                               object:panel];
+    [panel orderFront:nil];
+}
+
+- (void)_colorChosen:(id)sender
+{
+    NSColor *color = [[sender color] colorUsingColorSpaceName:NSCalibratedRGBColorSpace];
+    WebKitColor c;
+
+    if (!IMPL->colorRequest || !color)
+        return;
+    c.red = [color redComponent];
+    c.green = [color greenComponent];
+    c.blue = [color blueComponent];
+    c.alpha = [color alphaComponent];
+    webkit_color_chooser_request_set_color(IMPL->colorRequest, &c);
+}
+
+- (void)_colorPanelWillClose:(NSNotification *)note
+{
+    (void)note;
+    [self _endColorChooser:YES];
+}
+
+/* finish: tell the page the choice is made; not when the page ended it. */
+- (void)_endColorChooser:(BOOL)finish
+{
+    NSColorPanel *panel;
+    WebKitColorChooserRequest *request = IMPL ? IMPL->colorRequest : NULL;
+
+    if (!request)
+        return;
+    IMPL->colorRequest = NULL;
+    panel = [NSColorPanel sharedColorPanel];
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                    name:NSWindowWillCloseNotification
+                                                  object:panel];
+    if (sColorPanelOwner == self) {
+        sColorPanelOwner = nil;
+        [panel setTarget:nil];
+    }
+    g_signal_handlers_disconnect_by_func(request, onColorChooserFinished, self);
+    if (finish)
+        webkit_color_chooser_request_finish(request);
+    else
+        [panel orderOut:nil];
+    g_object_unref(request);
+}
+
+- (BOOL)_scriptDialog:(WebKitScriptDialog *)dialog
+{
+    SEL sel = selectorForDialog(webkit_script_dialog_get_dialog_type(dialog));
+    if (!sel || ![IMPL->uiDelegate respondsToSelector:sel])
+        return NO;
+    webkit_script_dialog_ref(dialog);
+    [self performSelector:@selector(_answerScriptDialog:)
+               withObject:[NSValue valueWithPointer:dialog]
+               afterDelay:0];
+    return YES;
+}
+
+- (void)_answerScriptDialog:(NSValue *)value
+{
+    WebKitScriptDialog *dialog = [value pointerValue];
+    WebKitScriptDialogType type = webkit_script_dialog_get_dialog_type(dialog);
+    id d = IMPL->uiDelegate;
+    const char *m = webkit_script_dialog_get_message(dialog);
+    NSString *message = m ? [NSString stringWithUTF8String:m] : @"";
+
+    /* The delegate may have changed since: then WebKit's answer stands. */
+    if ([d respondsToSelector:selectorForDialog(type)]) {
+        switch (type) {
+        case WEBKIT_SCRIPT_DIALOG_ALERT:
+            [d webView:self runJavaScriptAlertPanelWithMessage:message initiatedByFrame:[self mainFrame]];
+            break;
+        case WEBKIT_SCRIPT_DIALOG_CONFIRM:
+            webkit_script_dialog_confirm_set_confirmed(dialog,
+                [d webView:self runJavaScriptConfirmPanelWithMessage:message
+                    initiatedByFrame:[self mainFrame]]);
+            break;
+        case WEBKIT_SCRIPT_DIALOG_BEFORE_UNLOAD_CONFIRM:
+            webkit_script_dialog_confirm_set_confirmed(dialog,
+                [d webView:self runBeforeUnloadConfirmPanelWithMessage:message
+                    initiatedByFrame:[self mainFrame]]);
+            break;
+        case WEBKIT_SCRIPT_DIALOG_PROMPT: {
+            const char *def = webkit_script_dialog_prompt_get_default_text(dialog);
+            NSString *text = [d webView:self runJavaScriptTextInputPanelWithPrompt:message
+                            defaultText:def ? [NSString stringWithUTF8String:def] : @""
+                       initiatedByFrame:[self mainFrame]];
+            /* Left unset, prompt() returns null, as for Cancel. */
+            if (text)
+                webkit_script_dialog_prompt_set_text(dialog, [text UTF8String]);
+            break;
+        }
+        }
+    }
+    webkit_script_dialog_close(dialog);
+    webkit_script_dialog_unref(dialog);
+}
+
+- (BOOL)_fileChooser:(WebKitFileChooserRequest *)request
+{
+    SEL sel = @selector(webView:runOpenPanelForFileButtonWithResultListener:allowMultipleFiles:);
+    if (![IMPL->uiDelegate respondsToSelector:sel]) {
+        /* An application that does not choose the files itself gets the
+         * framework's own open panel; WPE would cancel the request. */
+        [self performSelector:@selector(_runFileChooser:)
+                   withObject:[NSValue valueWithPointer:g_object_ref(request)]
+                   afterDelay:0];
+        return YES;
+    }
+    GSWebOpenPanelListener *listener = [[GSWebOpenPanelListener alloc] initWithRequest:request];
+    [self performSelector:@selector(_runOpenPanel:) withObject:listener afterDelay:0];
+    [listener release];
+    return YES;
+}
+
+- (void)_runOpenPanel:(GSWebOpenPanelListener *)listener
+{
+    id d = IMPL->uiDelegate;
+    if (![d respondsToSelector:@selector(webView:runOpenPanelForFileButtonWithResultListener:allowMultipleFiles:)])
+        return;   /* the listener cancels when it goes */
+    [d webView:self runOpenPanelForFileButtonWithResultListener:listener
+        allowMultipleFiles:[listener allowsMultipleFiles]];
+}
+
+- (BOOL)_failedWithCertificate:(GTlsCertificate *)certificate errors:(GTlsCertificateFlags)errors
+                        forURI:(const char *)uri
+{
+    id d = IMPL->frameLoadDelegate;
+    if (![d respondsToSelector:@selector(webView:didFailLoadWithCertificate:errors:forURL:)])
+        return NO;
+    [d webView:self didFailLoadWithCertificate:[WebCertificate _certificateWithTLSCertificate:certificate]
+        errors:(NSUInteger)errors
+        forURL:uri ? [NSString stringWithUTF8String:uri] : @""];
+    return YES;
+}
+
+- (WebCertificate *)serverCertificate
+{
+    GTlsCertificate *certificate = NULL;
+    GTlsCertificateFlags errors = 0;
+    if (!IMPL->webView || !webkit_web_view_get_tls_info(IMPL->webView, &certificate, &errors))
+        return nil;
+    return [WebCertificate _certificateWithTLSCertificate:certificate];
+}
+
+- (NSUInteger)certificateErrors
+{
+    GTlsCertificate *certificate = NULL;
+    GTlsCertificateFlags errors = 0;
+    if (!IMPL->webView || !webkit_web_view_get_tls_info(IMPL->webView, &certificate, &errors))
+        return 0;
+    return (NSUInteger)errors;
+}
+
+- (void)_noteInsecureContent
+{
+    IMPL->insecureContent = YES;
+}
+
+- (BOOL)hasInsecureContent
+{
+    return IMPL->insecureContent;
+}
+
+- (BOOL)_decideNavigation:(WebKitPolicyDecision *)decision
+{
+    WebKitNavigationAction *action;
+    GSWebPolicyListener *listener;
+    NSURLRequest *request;
+    const char *uri;
+
+    if (![IMPL->policyDelegate respondsToSelector:
+            @selector(webView:decidePolicyForNavigationAction:request:frame:decisionListener:)])
+        return FALSE;
+    action = webkit_navigation_policy_decision_get_navigation_action(
+        WEBKIT_NAVIGATION_POLICY_DECISION(decision));
+    /* The delegate is asked about the page, as its protocol says; frames
+       inside it go their way. */
+    WebKitFrameInfo *target = webkit_navigation_action_get_target_frame_info(action);
+    if (target && !webkit_frame_info_is_main_frame(target))
+        return FALSE;
+    uri = webkit_uri_request_get_uri(webkit_navigation_action_get_request(action));
+    request = [NSURLRequest requestWithURL:
+        [NSURL URLWithString:[NSString stringWithUTF8String:uri ?: ""]]];
+    listener = [[[GSWebPolicyListener alloc] initWithDecision:decision] autorelease];
+    /* From the run loop: the delegate may load a page in place of this
+       one, which WebKit does not take from inside its own signal. */
+    [self performSelector:@selector(_askPolicyDelegate:)
+               withObject:[NSArray arrayWithObjects:actionInformation(action), request, listener, nil]
+               afterDelay:0];
+    return TRUE;
+}
+
+- (void)_askPolicyDelegate:(NSArray *)question
+{
+    id d = IMPL->policyDelegate;
+    id listener = [question objectAtIndex:2];
+
+    if ([d respondsToSelector:@selector(webView:decidePolicyForNavigationAction:request:frame:decisionListener:)]) {
+        [d webView:self decidePolicyForNavigationAction:[question objectAtIndex:0]
+            request:[question objectAtIndex:1] frame:[self mainFrame] decisionListener:listener];
+    } else {
+        [listener use];
+    }
+}
+
+- (NSImage *)mainFrameIcon
+{
+    return IMPL ? IMPL->icon : nil;
+}
+
+/* Of the sizes a site offers, the smallest that is still sharp at 32
+   pixels, the size the largest uses of it need. */
+- (void)_iconsChanged:(WebKitImageList *)icons
+{
+    WebKitImage *best = NULL;
+    id d;
+
+    if (!IMPL || !icons)
+        return;
+    for (gsize i = 0; i < webkit_image_list_get_length(icons); i++) {
+        WebKitImage *image = webkit_image_list_get(icons, i);
+        int w = webkit_image_get_width(image), bw = best ? webkit_image_get_width(best) : 0;
+        if (!best || (bw < 32 && w > bw) || (w >= 32 && w < bw))
+            best = image;
+    }
+    if (!best)
+        return;
+    [IMPL->icon release];
+    IMPL->icon = [imageFromWebKitImage(best) retain];
+    d = IMPL->frameLoadDelegate;
+    if (IMPL->icon && [d respondsToSelector:@selector(webView:didReceiveIcon:forFrame:)])
+        [d webView:self didReceiveIcon:IMPL->icon forFrame:[self mainFrame]];
+}
+
+- (BOOL)isWebProcessResponsive
+{
+    return IMPL->webView ? webkit_web_view_get_is_web_process_responsive(IMPL->webView) : NO;
+}
+
+- (void)terminateWebProcess
+{
+    if (IMPL->webView) {
+        webkit_web_view_terminate_web_process(IMPL->webView);
+    }
+}
+
+static WebMediaCaptureState captureState(WebKitMediaCaptureState state)
+{
+    switch (state) {
+    case WEBKIT_MEDIA_CAPTURE_STATE_ACTIVE:
+        return WebMediaCaptureActive;
+    case WEBKIT_MEDIA_CAPTURE_STATE_MUTED:
+        return WebMediaCaptureMuted;
+    default:
+        return WebMediaCaptureNone;
+    }
+}
+
+- (WebMediaCaptureState)cameraCaptureState
+{
+    return IMPL->webView ? captureState(webkit_web_view_get_camera_capture_state(IMPL->webView))
+                         : WebMediaCaptureNone;
+}
+
+- (WebMediaCaptureState)microphoneCaptureState
+{
+    return IMPL->webView ? captureState(webkit_web_view_get_microphone_capture_state(IMPL->webView))
+                         : WebMediaCaptureNone;
+}
+
+- (void)stopMediaCapture
+{
+    if (!IMPL->webView)
+        return;
+    webkit_web_view_set_camera_capture_state(IMPL->webView, WEBKIT_MEDIA_CAPTURE_STATE_NONE);
+    webkit_web_view_set_microphone_capture_state(IMPL->webView, WEBKIT_MEDIA_CAPTURE_STATE_NONE);
+}
+
+- (BOOL)isPlayingAudio
+{
+    return IMPL->webView && webkit_web_view_is_playing_audio(IMPL->webView);
+}
+
+- (BOOL)isMuted
+{
+    return IMPL->webView && webkit_web_view_get_is_muted(IMPL->webView);
+}
+
+- (void)setMuted:(BOOL)muted
+{
+    if (IMPL->webView)
+        webkit_web_view_set_is_muted(IMPL->webView, muted ? TRUE : FALSE);
+}
+
+- (void)_audioStateChanged
+{
+    id d = IMPL->uiDelegate;
+
+    if ([d respondsToSelector:@selector(webViewAudioStateDidChange:)])
+        [d webViewAudioStateDidChange:self];
+}
+
+- (BOOL)isInFullScreen
+{
+    return IMPL->fullScreen;
+}
+
+/* Taking the headless toplevel out of full screen is what WebKit reads as
+ * the window leaving it: it takes the page out and says so through
+ * leave-fullscreen. */
+- (void)exitFullScreen
+{
+    if (IMPL->webView && IMPL->fullScreen) {
+        wpe_toplevel_unfullscreen(wpe_view_get_toplevel(IMPL->wpeView));
+    }
+}
+
+- (void)_fullScreenChanged:(NSNumber *)on
+{
+    id d = IMPL->uiDelegate;
+
+    if (IMPL->fullScreen == [on boolValue]) {
+        return;
+    }
+    IMPL->fullScreen = [on boolValue];
+    if (IMPL->fullScreen) {
+        if ([d respondsToSelector:@selector(webViewEnterFullScreen:)]) {
+            [d webViewEnterFullScreen:self];
+        }
+    } else if ([d respondsToSelector:@selector(webViewExitFullScreen:)]) {
+        [d webViewExitFullScreen:self];
+    }
+}
+
+- (void)_captureStateChanged
+{
+    id d = IMPL->uiDelegate;
+
+    if ([d respondsToSelector:@selector(webViewMediaCaptureStateDidChange:)])
+        [d webViewMediaCaptureStateDidChange:self];
+}
+
+- (void)_webProcessTerminated:(NSNumber *)reason
+{
+    id d = IMPL->uiDelegate;
+
+    if ([d respondsToSelector:@selector(webView:webProcessDidTerminate:)]) {
+        [d webView:self webProcessDidTerminate:(WebProcessTerminationReason)[reason intValue]];
+    }
+}
+
+- (void)_responsivenessChanged:(NSNumber *)responsive
+{
+    id d = IMPL->uiDelegate;
+
+    if ([d respondsToSelector:@selector(webView:webProcessDidBecomeResponsive:)]) {
+        [d webView:self webProcessDidBecomeResponsive:[responsive boolValue]];
+    }
+}
+
+- (void)allowCertificate:(WebCertificate *)certificate forHost:(NSString *)host
+{
+    if (!IMPL->webView || !certificate || ![host length])
+        return;
+    webkit_network_session_allow_tls_certificate_for_host(
+        webkit_web_view_get_network_session(IMPL->webView),
+        (GTlsCertificate *)[certificate _tlsCertificate], [host UTF8String]);
+}
+
+static SEL credentialSelector(void)
+{
+    return @selector(webView:credentialForAuthenticationChallengeOnHost:port:realm:isProxy:previousFailureCount:);
+}
+
+/* Client certificates have no API here: WebKit's default (none) stands. */
+- (BOOL)_authenticate:(WebKitAuthenticationRequest *)request
+{
+    if (webkit_authentication_request_get_scheme(request)
+            == WEBKIT_AUTHENTICATION_SCHEME_CLIENT_CERTIFICATE_REQUESTED
+        || ![IMPL->uiDelegate respondsToSelector:credentialSelector()])
+        return NO;
+    g_object_ref(request);
+    [self performSelector:@selector(_answerAuthentication:)
+               withObject:[NSValue valueWithPointer:request]
+               afterDelay:0];
+    return YES;
+}
+
+- (void)_answerAuthentication:(NSValue *)value
+{
+    WebKitAuthenticationRequest *request = [value pointerValue];
+    id d = IMPL->uiDelegate;
+    NSURLCredential *credential = nil;
+
+    if ([d respondsToSelector:credentialSelector()]) {
+        const char *host = webkit_authentication_request_get_host(request);
+        const char *realm = webkit_authentication_request_get_realm(request);
+        credential = [d webView:self
+            credentialForAuthenticationChallengeOnHost:host ? [NSString stringWithUTF8String:host] : @""
+                                                  port:webkit_authentication_request_get_port(request)
+                                                 realm:realm ? [NSString stringWithUTF8String:realm] : @""
+                                               isProxy:webkit_authentication_request_is_for_proxy(request)
+                                  previousFailureCount:webkit_authentication_request_is_retry(request) ? 1 : 0];
+    }
+    if (credential) {
+        WebKitCredentialPersistence persistence =
+            [credential persistence] == NSURLCredentialPersistenceNone
+                ? WEBKIT_CREDENTIAL_PERSISTENCE_NONE
+                : [credential persistence] == NSURLCredentialPersistencePermanent
+                    ? WEBKIT_CREDENTIAL_PERSISTENCE_PERMANENT
+                    : WEBKIT_CREDENTIAL_PERSISTENCE_FOR_SESSION;
+        WebKitCredential *c = webkit_credential_new([[credential user] UTF8String],
+                                                    [[credential password] UTF8String],
+                                                    persistence);
+        webkit_authentication_request_authenticate(request, c);
+        webkit_credential_free(c);
+    } else {
+        webkit_authentication_request_cancel(request);
+    }
+    g_object_unref(request);
 }
 
 - (void)_locationChangedWithinPage
@@ -806,28 +2199,64 @@ static NSInteger sLastPasteboardCount;
 
 - (void)drawRect:(NSRect)dirty
 {
-    if (!IMPL || !IMPL->rep) {
+    if (!IMPL || !IMPL->frame) {
         [[NSColor whiteColor] set];
         NSRectFill(dirty);
         return;
     }
 
     NSRect b = [self bounds];
+    int w = IMPL->frameWidth, h = IMPL->frameHeight;
     NSGraphicsContext *ctx = [NSGraphicsContext currentContext];
-    [ctx saveGraphicsState];
+    cairo_t *ct = currentCairo(ctx);
 
-    /* This view is flipped so that AppKit event coordinates line up with web
-     * coordinates (origin top-left). NSBitmapImageRep draws bottom-up, so undo
-     * the flip for the blit only. */
+    if (!ct) {
+        /* A context without cairo gets the frame as an image. */
+        [ctx saveGraphicsState];
+        [self _concatFlipForHeight:NSHeight(b) atY:0.0];
+        [[self currentFrameImageRep] drawInRect:NSMakeRect(0.0, 0.0, NSWidth(b), NSHeight(b))];
+        [ctx restoreGraphicsState];
+        return;
+    }
+
+    /* The backend keeps the view's transform to itself and applies it per
+     * operation, as for its own images. The view is flipped, so in its
+     * coordinates the frame's rows run top to bottom as they do in memory. */
+    NSAffineTransformStruct m = [[ctx GSCurrentCTM] transformStruct];
+    cairo_matrix_t ctm;
+    cairo_matrix_init(&ctm, m.m11, m.m12, m.m21, m.m22, m.tX, m.tY);
+    cairo_save(ct);
+    cairo_transform(ct, &ctm);
+    cairo_new_path(ct);
+    /* Only what needs drawing: a small change costs a small upload. */
+    const NSRect *rects;
+    NSInteger count;
+    [self getRectsBeingDrawn:&rects count:&count];
+    for (NSInteger i = 0; i < count; i++) {
+        cairo_rectangle(ct, NSMinX(rects[i]), NSMinY(rects[i]), NSWidth(rects[i]), NSHeight(rects[i]));
+    }
+    /* While the view is being resized the frame of the old size is shown
+     * stretched until WebKit sends one of the new size. */
+    if (w != (int)NSWidth(b) || h != (int)NSHeight(b)) {
+        cairo_scale(ct, NSWidth(b) / w, NSHeight(b) / h);
+    }
+    cairo_set_source_surface(ct, IMPL->frame, 0.0, 0.0);
+    cairo_set_operator(ct, CAIRO_OPERATOR_SOURCE);
+    cairo_fill(ct);
+    cairo_restore(ct);
+}
+
+/* This view is flipped so that AppKit event coordinates line up with web
+ * coordinates (origin top-left). A bitmap draws bottom-up, so the flip is
+ * undone for a blit of height rows whose top is at y. */
+- (void)_concatFlipForHeight:(CGFloat)height atY:(CGFloat)y
+{
     if ([self isFlipped]) {
         NSAffineTransform *t = [NSAffineTransform transform];
-        [t translateXBy:0.0 yBy:NSHeight(b)];
+        [t translateXBy:0.0 yBy:y + height];
         [t scaleXBy:1.0 yBy:-1.0];
         [t concat];
     }
-    [IMPL->rep drawInRect:NSMakeRect(0.0, 0.0, NSWidth(b), NSHeight(b))];
-
-    [ctx restoreGraphicsState];
 }
 
 /* Keep the web content the same size as the view. Otherwise the frame is
@@ -990,13 +2419,18 @@ static guint keysymForNSEvent(NSEvent *e)
 {
     if (!IMPL || !IMPL->wpeView) return;
     NSPoint p = [self convertPoint:[e locationInWindow] fromView:nil];
-    /* AppKit scroll deltas are in "lines"; WebKit expects pixels for precise
-     * deltas. Scale by a typical line height. */
-    const double kLine = 40.0;
+    /* The X11 backend reports a wheel as clicks (one per notch). Sent as
+     * clicks rather than as precise pixels, WebKit scrolls by its own line
+     * step for the view's size and animates the scroll, as with a wheel in
+     * other browsers; precise deltas are meant for touchpads and are
+     * applied at once, which jumps. WPE counts wheel clicks the way
+     * AppKit does, so the deltas pass unchanged and a page scrolls the way
+     * the desktop's scroll views do for the same wheel, whatever direction
+     * the system sets. */
     WPEEvent *ev = wpe_event_scroll_new(IMPL->wpeView, WPE_INPUT_SOURCE_MOUSE,
         timeFromNSEvent(e), modifiersFromNSEvent(e),
-        [e deltaX] * kLine, [e deltaY] * kLine,
-        TRUE /* precise */, FALSE /* is_stop */, p.x, p.y);
+        [e deltaX], [e deltaY],
+        FALSE /* precise */, FALSE /* is_stop */, p.x, p.y);
     if (!ev) return;
     wpe_view_event(IMPL->wpeView, ev);
     wpe_event_unref(ev);
@@ -1021,11 +2455,33 @@ static guint keysymForNSEvent(NSEvent *e)
 
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return YES; }
 
+/* A point is more than a device pixel when the screen is scaled
+ * (GSScaleFactor). WebKit draws the page at the scale it is told, so that
+ * the frame has a pixel for every device pixel and is not stretched when it
+ * is drawn into the view. Page and input coordinates stay in points. */
+- (void)_updateDeviceScale
+{
+    NSWindow *window = [self window];
+    double scale = window ? [window userSpaceScaleFactor] : 1.0;
+
+    if (!IMPL || !IMPL->wpeView || scale <= 0.0 || scale == IMPL->deviceScale) {
+        return;
+    }
+    IMPL->deviceScale = scale;
+    wpe_toplevel_scale_changed(wpe_view_get_toplevel(IMPL->wpeView), scale);
+}
+
 - (void)viewDidMoveToWindow
 {
     [super viewDidMoveToWindow];
-    if ([self window])
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidChangeScreenNotification object:nil];
+    if ([self window]) {
         [[self window] setAcceptsMouseMovedEvents:YES];
+        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(_updateDeviceScale)
+                                                     name:NSWindowDidChangeScreenNotification
+                                                   object:[self window]];
+        [self _updateDeviceScale];
+    }
 }
 
 /* ---- Navigation ---- */
@@ -1105,6 +2561,29 @@ static guint keysymForNSEvent(NSEvent *e)
 
 /* ---- JavaScript ---- */
 
+static void onResourceData(GObject *src, GAsyncResult *res, gpointer data)
+{
+    void (^handler)(NSData *) = data;
+    gsize length = 0;
+    guchar *bytes = webkit_web_resource_get_data_finish(WEBKIT_WEB_RESOURCE(src), res, &length, NULL);
+
+    handler(bytes ? [NSData dataWithBytes:bytes length:length] : nil);
+    g_free(bytes);
+    Block_release(handler);
+}
+
+- (void)fetchMainResourceData:(void (^)(NSData *data))handler
+{
+    WebKitWebResource *resource = (IMPL && IMPL->webView)
+        ? webkit_web_view_get_main_resource(IMPL->webView) : NULL;
+
+    if (!resource) {
+        handler(nil);
+        return;
+    }
+    webkit_web_resource_get_data(resource, NULL, onResourceData, Block_copy(handler));
+}
+
 typedef struct JSCallCtx { void (^handler)(NSString *, NSError *); } JSCallCtx;
 
 static void onJSFinished(GObject *src, GAsyncResult *res, gpointer data)
@@ -1146,9 +2625,54 @@ static void onJSFinished(GObject *src, GAsyncResult *res, gpointer data)
         [script UTF8String], -1, NULL, NULL, NULL, onJSFinished, ctx);
 }
 
+- (WebUserContentController *)userContentController
+{
+    return IMPL ? IMPL->userContent : nil;
+}
+
 - (NSBitmapImageRep *)currentFrameImageRep
 {
-    return (IMPL && IMPL->rep) ? [[IMPL->rep retain] autorelease] : nil;
+    if (!IMPL || !IMPL->frame) {
+        return nil;
+    }
+    int w = IMPL->frameWidth, h = IMPL->frameHeight;
+    /* Read back through cairo: a dma-buf frame is in the X server. */
+    cairo_surface_t *image = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    cairo_t *cr = cairo_create(image);
+    cairo_set_source_surface(cr, IMPL->frame, 0.0, 0.0);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_paint(cr);
+    cairo_destroy(cr);
+    cairo_surface_flush(image);
+    int stride = cairo_image_surface_get_stride(image);
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+        initWithBitmapDataPlanes:NULL
+                      pixelsWide:w
+                      pixelsHigh:h
+                   bitsPerSample:8
+                 samplesPerPixel:4
+                        hasAlpha:YES
+                        isPlanar:NO
+                  colorSpaceName:NSDeviceRGBColorSpace
+                     bytesPerRow:w * 4
+                    bitsPerPixel:32];
+    const unsigned char *src;
+    unsigned char *dst = [rep bitmapData];
+
+    /* AppKit's bitmaps are R,G,B,A in memory; the frame is B,G,R,A. */
+    src = cairo_image_surface_get_data(image);
+    for (int y = 0; y < h; y++) {
+        const unsigned char *s = src + (size_t)y * stride;
+        unsigned char *d = dst + (size_t)y * w * 4;
+        for (int x = 0; x < w; x++, s += 4, d += 4) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+    }
+    cairo_surface_destroy(image);
+    return [rep autorelease];
 }
 
 /* ---- Editing and the pasteboard ------------------------------------------
@@ -1272,6 +2796,17 @@ static void onJSFinished(GObject *src, GAsyncResult *res, gpointer data)
     g_object_unref(request);
 }
 
+- (void)setPageZoom:(double)zoom
+{
+    if (IMPL && IMPL->webView)
+        webkit_web_view_set_zoom_level(IMPL->webView, zoom);
+}
+
+- (double)pageZoom
+{
+    return (IMPL && IMPL->webView) ? webkit_web_view_get_zoom_level(IMPL->webView) : 1.0;
+}
+
 /* ---- Text zoom ---- */
 
 - (void)makeTextLarger:(id)sender
@@ -1346,11 +2881,17 @@ static void onJSFinished(GObject *src, GAsyncResult *res, gpointer data)
         "default-font-size", (guint32)[p defaultFontSize],
         "default-monospace-font-size", (guint32)[p defaultFixedFontSize],
         "minimum-font-size", (guint32)[p minimumFontSize],
+        "enable-smooth-scrolling", TRUE,
         NULL);
     /* For debugging pages: with WEBKIT_CONSOLE_STDOUT set, their console
      * messages (errors included) are printed on the application's stdout. */
     if (getenv("WEBKIT_CONSOLE_STDOUT"))
         g_object_set(settings, "enable-write-console-messages-to-stdout", TRUE, NULL);
+    /* For testing pages that capture on a machine without a camera or
+     * microphone: with WEBKIT_MOCK_CAPTURE_DEVICES set, WebKit offers
+     * pretend ones. */
+    if (getenv("WEBKIT_MOCK_CAPTURE_DEVICES"))
+        g_object_set(settings, "enable-mock-capture-devices", TRUE, NULL);
 }
 
 /* ---- History ---- */
@@ -1375,6 +2916,32 @@ static void onJSFinished(GObject *src, GAsyncResult *res, gpointer data)
     int count = (int)g_list_length(list);
     g_list_free(list);
     return count;
+}
+
+- (NSArray *)_historyItemsFrom:(int)first step:(int)step limit:(int)limit
+{
+    NSMutableArray *items = [NSMutableArray array];
+    WebKitBackForwardList *list;
+    int i;
+
+    if (!IMPL || !IMPL->webView)
+        return items;
+    list = webkit_web_view_get_back_forward_list(IMPL->webView);
+    for (i = 0; i < limit; i++) {
+        WebKitBackForwardListItem *item =
+            webkit_back_forward_list_get_nth_item(list, first + i * step);
+        if (!item)
+            break;
+        [items addObject:[[[WebHistoryItem alloc] _initWithItem:item] autorelease]];
+    }
+    return items;
+}
+
+- (void)_goToHistoryItem:(WebHistoryItem *)item
+{
+    if (IMPL && IMPL->webView && item)
+        webkit_web_view_go_to_back_forward_list_item(IMPL->webView,
+            WEBKIT_BACK_FORWARD_LIST_ITEM([item _item]));
 }
 
 - (int)_forwardListCount
@@ -1457,6 +3024,8 @@ static void onJSFinished(GObject *src, GAsyncResult *res, gpointer data)
 - (id)frameLoadDelegate                   { return IMPL->frameLoadDelegate; }
 - (void)setUIDelegate:(id)delegate        { IMPL->uiDelegate = delegate; }
 - (id)uiDelegate                          { return IMPL->uiDelegate; }
+- (void)setPolicyDelegate:(id)delegate    { IMPL->policyDelegate = delegate; }
+- (id)policyDelegate                      { return IMPL->policyDelegate; }
 - (void)setDownloadDelegate:(id)delegate  { IMPL->downloadDelegate = delegate; }
 - (id)downloadDelegate                    { return IMPL->downloadDelegate; }
 
