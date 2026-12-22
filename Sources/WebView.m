@@ -19,6 +19,7 @@
 #import "GSWebNotification.h"
 #import "WebUserContentInternal.h"
 #import "GSWebDMABuf.h"
+#import <GNUstepGUI/GSTheme.h>
 
 #include <wpe/webkit.h>
 #include <wpe/wpe-platform.h>
@@ -850,6 +851,7 @@ static gboolean onAuthenticate(WebKitWebView *v, WebKitAuthenticationRequest *re
 static void onURIChanged(GObject *o, GParamSpec *p, gpointer data)
 {
     (void)p;
+    [(WebView *)data _applyPageBackground];
     if (webkit_web_view_is_loading(WEBKIT_WEB_VIEW(o)))
         return;
     [(WebView *)data _locationChangedWithinPage];
@@ -1462,6 +1464,16 @@ static void releasePrivateSession(void)
                                                  name:WebPreferencesChangedNotification
                                                object:nil];
     [self _applyPreferences];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(_themeChanged:)
+                                                 name:GSThemeDidActivateNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(_themeChanged:)
+                                                 name:NSSystemColorsDidChangeNotification
+                                               object:nil];
+    [self _applyTheme];
 }
 
 - (void)dealloc
@@ -2206,6 +2218,88 @@ static SEL credentialSelector(void)
         [d webView:self didChangeProgress:[self estimatedProgress]];
 }
 
+/* ---- The theme ---- */
+
+/* What a page shows where it draws nothing (an empty tab, the moment before
+ * the first frame): the theme's text background, the color AppKit puts
+ * behind a document. */
+static NSColor *themeDocumentBackground(void)
+{
+    NSColor *c = [[NSColor textBackgroundColor] colorUsingColorSpaceName:NSCalibratedRGBColorSpace];
+
+    return c ? c : [NSColor whiteColor];
+}
+
+/* A dark theme is one whose document background is dark. */
+static BOOL themeIsDark(void)
+{
+    NSColor *c = themeDocumentBackground();
+
+    return 0.2126 * [c redComponent] + 0.7152 * [c greenComponent]
+         + 0.0722 * [c blueComponent] < 0.5;
+}
+
+/* Where no page is loaded (an empty tab, about:blank) WebKit shows the
+ * theme's document background. A loaded page keeps WebKit's own white
+ * behind it: a page that never asked for dark colors (color-scheme) draws
+ * black text on that white, as in every browser. Pages that do ask get
+ * their dark colors through dark mode below. */
+- (void)_applyPageBackground
+{
+    const char *uri;
+    WebKitColor color = { 1.0, 1.0, 1.0, 1.0 };
+
+    if (!IMPL || !IMPL->webView)
+        return;
+    uri = webkit_web_view_get_uri(IMPL->webView);
+    if (!uri || !*uri || strcmp(uri, "about:blank") == 0) {
+        NSColor *bg = themeDocumentBackground();
+
+        color.red = [bg redComponent];
+        color.green = [bg greenComponent];
+        color.blue = [bg blueComponent];
+    }
+    webkit_web_view_set_background_color(IMPL->webView, &color);
+}
+
+/* Gives WebKit the theme's look for what it draws itself: the background
+ * where no page is loaded, dark mode (prefers-color-scheme, and WebKit's
+ * own scroll bars and form controls), and overlay or classic scroll bars,
+ * as NSScroller's preferred style says. Again whenever the theme changes. */
+- (void)_applyTheme
+{
+    WPESettings *settings;
+
+    if (!IMPL || !IMPL->webView)
+        return;
+    [self _applyPageBackground];
+
+    settings = IMPL->display ? wpe_display_get_settings(IMPL->display) : NULL;
+    if (settings) {
+        GError *error = NULL;
+
+        if (!wpe_settings_set_value(settings, WPE_SETTING_DARK_MODE,
+                                    g_variant_new_boolean(themeIsDark()),
+                                    WPE_SETTINGS_SOURCE_APPLICATION, &error)) {
+            NSLog(@"WebView: cannot set dark mode: %s", error ? error->message : "?");
+            g_clear_error(&error);
+        }
+        if (!wpe_settings_set_value(settings, WPE_SETTING_OVERLAY_SCROLLBARS,
+                                    g_variant_new_boolean([NSScroller preferredScrollerStyle]
+                                                          == NSScrollerStyleOverlay),
+                                    WPE_SETTINGS_SOURCE_APPLICATION, &error)) {
+            NSLog(@"WebView: cannot set the scroll bar style: %s", error ? error->message : "?");
+            g_clear_error(&error);
+        }
+    }
+    [self setNeedsDisplay:YES];
+}
+
+- (void)_themeChanged:(NSNotification *)note
+{
+    [self _applyTheme];
+}
+
 /* ---- NSView ---- */
 
 - (BOOL)isFlipped        { return YES; }   /* match web coordinates */
@@ -2215,7 +2309,7 @@ static SEL credentialSelector(void)
 - (void)drawRect:(NSRect)dirty
 {
     if (!IMPL || !IMPL->frame) {
-        [[NSColor whiteColor] set];
+        [themeDocumentBackground() set];
         NSRectFill(dirty);
         return;
     }
