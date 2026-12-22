@@ -317,24 +317,39 @@ static GVariant *requestHeadersVariant(void)
 }
 
 /* The web process extension (GSWebProcessExtension.c) is installed next to
- * this library, in WebProcessExtensions. */
+ * this library, in WebProcessExtensions. A bundle that holds several
+ * architectures keeps each binary in <arch>/<library-combo>/ below the
+ * folder it would otherwise be in: the library in
+ * Versions/0/<arch>/<combo>/, and the extension in
+ * Versions/0/WebProcessExtensions/<arch>/<combo>/. Look there too. */
 static void setUpWebProcessExtension(void)
 {
     Dl_info info;
-    NSString *dir;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *libDir, *dir, *combo, *arch;
 
     if (!dladdr((void *)setUpWebProcessExtension, &info) || !info.dli_fname) {
         [NSException raise:NSInternalInconsistencyException
                     format:@"WebView: cannot find the WebKit library's own path"];
     }
     /* The library may have been loaded through a link to it. */
-    dir = [[[[NSString stringWithUTF8String:info.dli_fname] stringByResolvingSymlinksInPath]
-              stringByDeletingLastPathComponent]
-              stringByAppendingPathComponent:@"WebProcessExtensions"];
-    if (![[NSFileManager defaultManager] fileExistsAtPath:
-            [dir stringByAppendingPathComponent:@"libGSWebProcessExtension.so"]]) {
-        [NSException raise:NSInternalInconsistencyException
-                    format:@"WebView: the web process extension is missing from %@", dir];
+    libDir = [[[NSString stringWithUTF8String:info.dli_fname] stringByResolvingSymlinksInPath]
+                 stringByDeletingLastPathComponent];
+    dir = [libDir stringByAppendingPathComponent:@"WebProcessExtensions"];
+    if (![fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"libGSWebProcessExtension.so"]]) {
+        combo = [libDir lastPathComponent];
+        arch = [[libDir stringByDeletingLastPathComponent] lastPathComponent];
+        NSString *perArch = [[[[[libDir stringByDeletingLastPathComponent]
+                                  stringByDeletingLastPathComponent]
+                                 stringByAppendingPathComponent:@"WebProcessExtensions"]
+                                stringByAppendingPathComponent:arch]
+                               stringByAppendingPathComponent:combo];
+        if (![fm fileExistsAtPath:[perArch stringByAppendingPathComponent:@"libGSWebProcessExtension.so"]]) {
+            [NSException raise:NSInternalInconsistencyException
+                        format:@"WebView: the web process extension is missing from %@ and %@",
+                               dir, perArch];
+        }
+        dir = perArch;
     }
     webkit_web_context_set_web_process_extensions_directory(webkit_web_context_get_default(),
                                                             [dir fileSystemRepresentation]);
