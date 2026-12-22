@@ -59,6 +59,16 @@ typedef struct GSWebViewImpl {
     BOOL             fullScreen;          /* the page is in full screen */
     NSImage         *icon;                /* the page's favicon */
     WebUserContentController *userContent;
+    /* The page's own scroll bars, drawn by AppKit (see "Native scrollers"). */
+    BOOL             nativeScrolling;     /* AppKit scrollers stand in for WebKit's */
+    BOOL             scrollerOnLeft;      /* as NSScrollView places them */
+    BOOL             horizontalShown;     /* the page is wider than the view */
+    NSScroller      *vScroller, *hScroller;
+    double           scrollX, scrollY;    /* the page's scroll position, CSS px */
+    double           scrollWidth, scrollHeight, clientWidth, clientHeight;
+    BOOL             scrollHandlerRegistered;
+    WebKitUserScript *scrollScript;
+    WebKitUserStyleSheet *scrollStyleSheet;
 } GSWebViewImpl;
 
 #define IMPL ((GSWebViewImpl *)_impl)
@@ -409,6 +419,12 @@ static void applyCookiePolicy(WebKitNetworkSession *session)
 - (void)_downloadProgressed:(WebDownload *)download;
 - (void)_downloadFinished:(WebDownload *)download;
 - (void)_download:(WebDownload *)download failedWithError:(NSError *)error;
+- (void)_applyPageBackground;
+- (NSRect)_contentRect;
+- (void)_layoutScrollers;
+- (void)_scrollMetrics:(const double *)m;
+- (void)_scrollerTrackingEnded:(NSScroller *)scroller;
+- (void)_reinstallScrollScript;
 @end
 
 NSString *const WebActionNavigationTypeKey = @"WebActionNavigationTypeKey";
@@ -605,6 +621,8 @@ static gboolean onShowOptionMenu(WebKitWebView *v, WebKitOptionMenu *menu, WebKi
 {
     (void)v;
     NSRect frame = NSMakeRect(rect->x, rect->y, rect->width, rect->height);
+    NSRect content = [(WebView *)data _contentRect];
+    frame = NSOffsetRect(frame, NSMinX(content), NSMinY(content));
     g_object_ref(menu);
     [(WebView *)data performSelector:@selector(_showOptionMenu:)
                           withObject:[NSArray arrayWithObjects:
@@ -1232,6 +1250,25 @@ static void releasePrivateSession(void)
     }
 }
 
+/* A scroller that tells the view when the mouse lets go of it, so that the
+ * page's reports do not move its knob from under the mouse. */
+@interface GSWebScroller : NSScroller
+{
+@public
+    BOOL tracking;
+}
+@end
+
+@implementation GSWebScroller
+- (void)mouseDown:(NSEvent *)e
+{
+    tracking = YES;
+    [super mouseDown:e];
+    tracking = NO;
+    [(WebView *)[self target] _scrollerTrackingEnded:self];
+}
+@end
+
 @implementation WebView
 
 + (void)initialize
@@ -1473,6 +1510,10 @@ static void releasePrivateSession(void)
                                              selector:@selector(_themeChanged:)
                                                  name:NSSystemColorsDidChangeNotification
                                                object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(_defaultsChanged:)
+                                                 name:NSUserDefaultsDidChangeNotification
+                                               object:nil];
     [self _applyTheme];
 }
 
@@ -1480,10 +1521,23 @@ static void releasePrivateSession(void)
 {
     if (_impl) {
         [self _endColorChooser:YES];
+        [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                                 selector:@selector(_layoutScrollers)
+                                                   object:nil];
         if (IMPL->webView) {
             g_signal_handlers_disconnect_by_data(IMPL->webView, self);
+            g_signal_handlers_disconnect_by_data(
+                webkit_web_view_get_user_content_manager(IMPL->webView), self);
             g_object_set_data(G_OBJECT(IMPL->webView), "gs-webview", NULL);
         }
+        [IMPL->vScroller setTarget:nil];
+        [IMPL->hScroller setTarget:nil];
+        [IMPL->vScroller release];
+        [IMPL->hScroller release];
+        if (IMPL->scrollScript)
+            webkit_user_script_unref(IMPL->scrollScript);
+        if (IMPL->scrollStyleSheet)
+            webkit_user_style_sheet_unref(IMPL->scrollStyleSheet);
         /* Downloads outlive the view: they carry on into the Downloads
          * folder, with nobody to tell. */
         [IMPL->downloads makeObjectsPerformSelector:@selector(_forgetWebView)];
@@ -1522,6 +1576,7 @@ static void releasePrivateSession(void)
     const WPERectangle *rects = &whole;
     guint count = 1;
     BOOL shm = WPE_IS_BUFFER_SHM(buffer);
+    NSRect content = [self _contentRect];
     /* A new size, or a frame of the other kind, needs the whole frame;
      * otherwise only what changed. */
     BOOL whollyNew = !IMPL->frame || IMPL->frameWidth != w || IMPL->frameHeight != h
@@ -1566,8 +1621,10 @@ static void releasePrivateSession(void)
         if (shm && !copyFromSHM(WPE_BUFFER_SHM(buffer), IMPL->frame, r)) {
             break;
         }
-        /* The view is flipped: web and view coordinates are the same. */
-        [self setNeedsDisplayInRect:NSMakeRect(r.x, r.y, r.width, r.height)];
+        /* The view is flipped: web coordinates are view coordinates moved
+         * by where the page sits (beside the scrollers). */
+        [self setNeedsDisplayInRect:NSMakeRect(r.x + NSMinX(content), r.y + NSMinY(content),
+                                               r.width, r.height)];
     }
     if (damage)
         g_array_unref(damage);
@@ -2100,6 +2157,7 @@ static WebMediaCaptureState captureState(WebKitMediaCaptureState state)
         return;
     }
     IMPL->fullScreen = [on boolValue];
+    [self _layoutScrollers];
     if (IMPL->fullScreen) {
         if ([d respondsToSelector:@selector(webViewEnterFullScreen:)]) {
             [d webViewEnterFullScreen:self];
@@ -2273,6 +2331,7 @@ static BOOL themeIsDark(void)
     if (!IMPL || !IMPL->webView)
         return;
     [self _applyPageBackground];
+    [self _layoutScrollers];
 
     settings = IMPL->display ? wpe_display_get_settings(IMPL->display) : NULL;
     if (settings) {
@@ -2295,9 +2354,295 @@ static BOOL themeIsDark(void)
     [self setNeedsDisplay:YES];
 }
 
+- (void)_defaultsChanged:(NSNotification *)note
+{
+    (void)note;
+    /* After GNUstep has read the new defaults and forgotten its interface
+     * styles: the scrollers' side may have changed. */
+    [self performSelector:@selector(_layoutScrollers) withObject:nil afterDelay:0];
+}
+
 - (void)_themeChanged:(NSNotification *)note
 {
     [self _applyTheme];
+}
+
+/* ---- Native scrollers -------------------------------------------------
+ * The page's own scroll bars are AppKit's: NSScrollers beside the page,
+ * placed and drawn as the theme draws every scroll view's, as on macOS,
+ * where WebView keeps the page in an NSScrollView. WebKit lays out and
+ * scrolls the page in its web process, so a script there reports the
+ * page's size and scroll position, which set the scrollers, and moving a
+ * scroller scrolls the page. WebKit's own scroll bars for the page are
+ * hidden; boxes that scroll inside a page keep them, as in Safari.
+ *
+ * Only for classic scroll bars: when the theme prefers overlay scroll bars
+ * WebKit draws its own, which overlay the page as they should.
+ */
+
+#define GS_SCROLL_WORLD   "gnustep-webview"
+#define GS_SCROLL_HANDLER "gnustepScroll"
+
+/* Reports scrollX, scrollY, scrollWidth, scrollHeight, clientWidth and
+ * clientHeight of the top frame, once per animation frame while they
+ * change. Runs in a world of its own: the page cannot see it or send
+ * messages to it. */
+static const char *scrollScriptSource =
+    "(function () {\n"
+    "  var handler = window.webkit && window.webkit.messageHandlers\n"
+    "                && window.webkit.messageHandlers." GS_SCROLL_HANDLER ";\n"
+    "  if (!handler) return;\n"
+    "  var pending = false, last = '';\n"
+    "  function send() {\n"
+    "    pending = false;\n"
+    "    var e = document.scrollingElement || document.documentElement;\n"
+    "    if (!e) return;\n"
+    "    var m = [Math.round(window.scrollX), Math.round(window.scrollY),\n"
+    "             e.scrollWidth, e.scrollHeight, e.clientWidth, e.clientHeight].join(',');\n"
+    "    if (m !== last) { last = m; handler.postMessage(m); }\n"
+    "  }\n"
+    "  function changed() {\n"
+    "    if (!pending) { pending = true; requestAnimationFrame(send); }\n"
+    "  }\n"
+    "  addEventListener('scroll', changed, { passive: true });\n"
+    "  addEventListener('resize', changed);\n"
+    "  addEventListener('load', changed);\n"
+    "  var watch = new ResizeObserver(changed);\n"
+    "  watch.observe(document.documentElement);\n"
+    "  if (document.body) watch.observe(document.body);\n"
+    "  else addEventListener('DOMContentLoaded', function () {\n"
+    "    if (document.body) watch.observe(document.body); changed(); });\n"
+    "  changed();\n"
+    "})();\n";
+
+/* Hides WebKit's scroll bars for the page itself, from the user level so
+ * that a page's own scroll bar styles do not bring them back. */
+static const char *scrollStyleSource =
+    "html::-webkit-scrollbar, body::-webkit-scrollbar {\n"
+    "  width: 0 !important; height: 0 !important;\n"
+    "}\n"
+    "html { scrollbar-width: none !important; }\n";
+
+static void onScrollMessage(WebKitUserContentManager *m, JSCValue *value, gpointer data)
+{
+    double v[6];
+    char *s;
+
+    (void)m;
+    s = jsc_value_to_string(value);
+    if (s && sscanf(s, "%lf,%lf,%lf,%lf,%lf,%lf", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) == 6)
+        [(WebView *)data _scrollMetrics:v];
+    g_free(s);
+}
+
+/* Classic scroll bars, not in full screen, and not turned off with the
+ * GSWebViewNativeScrollers default. */
+- (BOOL)_wantsNativeScrollers
+{
+    id off = [[NSUserDefaults standardUserDefaults] objectForKey:@"GSWebViewNativeScrollers"];
+
+    if (!IMPL || !IMPL->webView || IMPL->fullScreen)
+        return NO;
+    if (off && ![off boolValue])
+        return NO;
+    return [NSScroller preferredScrollerStyle] != NSScrollerStyleOverlay;
+}
+
+/* Where the page is: the view but for the scrollers. */
+- (NSRect)_contentRect
+{
+    NSRect b = [self bounds];
+    CGFloat sw;
+
+    if (!IMPL || !IMPL->nativeScrolling)
+        return b;
+    sw = [NSScroller scrollerWidth];
+    if (IMPL->scrollerOnLeft)
+        b.origin.x += sw;
+    b.size.width = MAX(NSWidth(b) - sw, 1.0);
+    if (IMPL->horizontalShown)
+        b.size.height = MAX(NSHeight(b) - sw, 1.0);
+    return b;
+}
+
+- (void)_reinstallScrollScript
+{
+    WebKitUserContentManager *manager;
+
+    if (!IMPL || !IMPL->webView || !IMPL->nativeScrolling || !IMPL->scrollScript)
+        return;
+    manager = webkit_web_view_get_user_content_manager(IMPL->webView);
+    webkit_user_content_manager_remove_script(manager, IMPL->scrollScript);
+    webkit_user_content_manager_add_script(manager, IMPL->scrollScript);
+}
+
+/* Starts or stops the page's reports and hides or shows WebKit's own
+ * scroll bars for the page; pages already loaded get them on reload. */
+- (void)_setNativeScrolling:(BOOL)on
+{
+    WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(IMPL->webView);
+
+    IMPL->nativeScrolling = on;
+    if (!IMPL->scrollScript) {
+        IMPL->scrollScript = webkit_user_script_new_for_world(scrollScriptSource,
+            WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END,
+            GS_SCROLL_WORLD, NULL, NULL);
+        IMPL->scrollStyleSheet = webkit_user_style_sheet_new(scrollStyleSource,
+            WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, WEBKIT_USER_STYLE_LEVEL_USER, NULL, NULL);
+    }
+    if (!IMPL->scrollHandlerRegistered) {
+        IMPL->scrollHandlerRegistered = webkit_user_content_manager_register_script_message_handler(
+            manager, GS_SCROLL_HANDLER, GS_SCROLL_WORLD);
+        if (IMPL->scrollHandlerRegistered)
+            g_signal_connect(manager, "script-message-received::" GS_SCROLL_HANDLER,
+                             G_CALLBACK(onScrollMessage), self);
+        else
+            NSLog(@"WebView: cannot receive the page's scroll position");
+    }
+    if (on) {
+        webkit_user_content_manager_add_script(manager, IMPL->scrollScript);
+        webkit_user_content_manager_add_style_sheet(manager, IMPL->scrollStyleSheet);
+        /* The page that is showing gets them now, not at its next load. */
+        webkit_web_view_evaluate_javascript(IMPL->webView, scrollScriptSource, -1,
+                                            GS_SCROLL_WORLD, NULL, NULL, NULL, NULL);
+    } else {
+        webkit_user_content_manager_remove_script(manager, IMPL->scrollScript);
+        webkit_user_content_manager_remove_style_sheet(manager, IMPL->scrollStyleSheet);
+        IMPL->horizontalShown = NO;
+    }
+}
+
+/* Places the scrollers as NSScrollView does: on the right for the
+ * Macintosh and Windows interface styles, on the left otherwise (NeXT). */
+- (void)_layoutScrollers
+{
+    NSRect b;
+    CGFloat sw;
+    BOOL on, left;
+    NSInterfaceStyle style;
+
+    if (!IMPL)
+        return;
+    on = [self _wantsNativeScrollers];
+    if (on != IMPL->nativeScrolling)
+        [self _setNativeScrolling:on];
+    style = NSInterfaceStyleForKey(@"NSScrollViewInterfaceStyle", nil);
+    left = !(style == NSMacintoshInterfaceStyle || style == NSWindows95InterfaceStyle);
+    IMPL->scrollerOnLeft = left;
+
+    b = [self bounds];
+    sw = [NSScroller scrollerWidth];
+    if (on && !IMPL->vScroller) {
+        IMPL->vScroller = [[GSWebScroller alloc] initWithFrame:NSMakeRect(0, 0, sw, 4 * sw)];
+        [IMPL->vScroller setTarget:self];
+        [IMPL->vScroller setAction:@selector(_scrollerMoved:)];
+        [IMPL->vScroller setEnabled:NO];
+        [self addSubview:IMPL->vScroller];
+        IMPL->hScroller = [[GSWebScroller alloc] initWithFrame:NSMakeRect(0, 0, 4 * sw, sw)];
+        [IMPL->hScroller setTarget:self];
+        [IMPL->hScroller setAction:@selector(_scrollerMoved:)];
+        [IMPL->hScroller setEnabled:NO];
+        [self addSubview:IMPL->hScroller];
+    }
+    if (IMPL->vScroller) {
+        CGFloat hh = (on && IMPL->horizontalShown) ? sw : 0.0;
+
+        [IMPL->vScroller setHidden:!on];
+        [IMPL->hScroller setHidden:!(on && IMPL->horizontalShown)];
+        /* The view is flipped: its bottom is its maximum y. */
+        [IMPL->vScroller setFrame:NSMakeRect(left ? 0.0 : NSWidth(b) - sw, 0.0,
+                                             sw, MAX(NSHeight(b) - hh, 0.0))];
+        [IMPL->hScroller setFrame:NSMakeRect(left ? sw : 0.0, NSHeight(b) - sw,
+                                             MAX(NSWidth(b) - sw, 0.0), sw)];
+        [IMPL->vScroller setNeedsDisplay:YES];
+        [IMPL->hScroller setNeedsDisplay:YES];
+    }
+    [self _resizeWebContent];
+    [self setNeedsDisplay:YES];
+}
+
+static void setScroller(GSWebScroller *s, double pos, double total, double visible, BOOL keepValue)
+{
+    if (total > visible + 1.0 && visible > 0.0) {
+        double range = total - visible;
+
+        [s setEnabled:YES];
+        [s setKnobProportion:(float)(visible / total)];
+        if (!keepValue)
+            [s setFloatValue:(float)MIN(MAX(pos / range, 0.0), 1.0)];
+    } else {
+        [s setEnabled:NO];
+        [s setKnobProportion:1.0];
+        [s setFloatValue:0.0];
+    }
+}
+
+/* scrollX, scrollY, scrollWidth, scrollHeight, clientWidth, clientHeight */
+- (void)_scrollMetrics:(const double *)m
+{
+    BOOL wide;
+
+    if (!IMPL || !IMPL->nativeScrolling)
+        return;
+    IMPL->scrollX = m[0];
+    IMPL->scrollY = m[1];
+    IMPL->scrollWidth = m[2];
+    IMPL->scrollHeight = m[3];
+    IMPL->clientWidth = m[4];
+    IMPL->clientHeight = m[5];
+    wide = m[2] > m[4] + 1.0;
+    if (wide != IMPL->horizontalShown) {
+        IMPL->horizontalShown = wide;
+        [self _layoutScrollers];
+    }
+    setScroller((GSWebScroller *)IMPL->vScroller, m[1], m[3], m[5],
+                ((GSWebScroller *)IMPL->vScroller)->tracking);
+    setScroller((GSWebScroller *)IMPL->hScroller, m[0], m[2], m[4],
+                ((GSWebScroller *)IMPL->hScroller)->tracking);
+}
+
+- (void)_scrollerTrackingEnded:(NSScroller *)scroller
+{
+    (void)scroller;
+    if (!IMPL)
+        return;
+    setScroller((GSWebScroller *)IMPL->vScroller, IMPL->scrollY, IMPL->scrollHeight,
+                IMPL->clientHeight, NO);
+    setScroller((GSWebScroller *)IMPL->hScroller, IMPL->scrollX, IMPL->scrollWidth,
+                IMPL->clientWidth, NO);
+}
+
+/* A scroller moved: scroll the page there, a line (an arrow) or a page
+ * (the slot, or an arrow with Alt) at a time, or to where the knob is. */
+- (void)_scrollerMoved:(NSScroller *)s
+{
+    BOOL vertical = (s == IMPL->vScroller);
+    double pos = vertical ? IMPL->scrollY : IMPL->scrollX;
+    double total = vertical ? IMPL->scrollHeight : IMPL->scrollWidth;
+    double visible = vertical ? IMPL->clientHeight : IMPL->clientWidth;
+    double range = MAX(total - visible, 0.0), line = 40.0, page = MAX(visible - line, line);
+    double to;
+    char js[160];
+
+    switch ([s hitPart]) {
+    case NSScrollerDecrementLine: to = pos - line; break;
+    case NSScrollerIncrementLine: to = pos + line; break;
+    case NSScrollerDecrementPage: to = pos - page; break;
+    case NSScrollerIncrementPage: to = pos + page; break;
+    default:                      to = [s floatValue] * range; break;
+    }
+    to = MIN(MAX(to, 0.0), range);
+    /* Held arrows repeat before the page reports back: count from here. */
+    if (vertical)
+        IMPL->scrollY = to;
+    else
+        IMPL->scrollX = to;
+    if ([s hitPart] != NSScrollerKnob && [s hitPart] != NSScrollerKnobSlot)
+        [s setFloatValue:range > 0.0 ? (float)(to / range) : 0.0f];
+    snprintf(js, sizeof js, "window.scrollTo({ left: %d, top: %d, behavior: 'instant' });",
+             (int)IMPL->scrollX, (int)IMPL->scrollY);
+    webkit_web_view_evaluate_javascript(IMPL->webView, js, -1, GS_SCROLL_WORLD,
+                                        NULL, NULL, NULL, NULL);
 }
 
 /* ---- NSView ---- */
@@ -2314,16 +2659,25 @@ static BOOL themeIsDark(void)
         return;
     }
 
-    NSRect b = [self bounds];
+    /* The page fills the view but for the scrollers; the corner where
+     * two scrollers meet is the window's. */
+    NSRect b = [self _contentRect];
     int w = IMPL->frameWidth, h = IMPL->frameHeight;
     NSGraphicsContext *ctx = [NSGraphicsContext currentContext];
     cairo_t *ct = currentCairo(ctx);
 
+    if (IMPL->nativeScrolling && IMPL->horizontalShown) {
+        CGFloat sw = [NSScroller scrollerWidth];
+        NSRect all = [self bounds];
+        [[NSColor windowBackgroundColor] set];
+        NSRectFill(NSMakeRect(IMPL->scrollerOnLeft ? 0.0 : NSMaxX(all) - sw,
+                              NSMaxY(all) - sw, sw, sw));
+    }
     if (!ct) {
         /* A context without cairo gets the frame as an image. */
         [ctx saveGraphicsState];
-        [self _concatFlipForHeight:NSHeight(b) atY:0.0];
-        [[self currentFrameImageRep] drawInRect:NSMakeRect(0.0, 0.0, NSWidth(b), NSHeight(b))];
+        [self _concatFlipForHeight:NSHeight(b) atY:NSMinY(b)];
+        [[self currentFrameImageRep] drawInRect:NSMakeRect(NSMinX(b), 0.0, NSWidth(b), NSHeight(b))];
         [ctx restoreGraphicsState];
         return;
     }
@@ -2342,8 +2696,11 @@ static BOOL themeIsDark(void)
     NSInteger count;
     [self getRectsBeingDrawn:&rects count:&count];
     for (NSInteger i = 0; i < count; i++) {
-        cairo_rectangle(ct, NSMinX(rects[i]), NSMinY(rects[i]), NSWidth(rects[i]), NSHeight(rects[i]));
+        NSRect r = NSIntersectionRect(rects[i], b);
+        if (!NSIsEmptyRect(r))
+            cairo_rectangle(ct, NSMinX(r), NSMinY(r), NSWidth(r), NSHeight(r));
     }
+    cairo_translate(ct, NSMinX(b), NSMinY(b));
     /* While the view is being resized the frame of the old size is shown
      * stretched until WebKit sends one of the new size. */
     if (w != (int)NSWidth(b) || h != (int)NSHeight(b)) {
@@ -2373,7 +2730,7 @@ static BOOL themeIsDark(void)
  * clicks land away from what is drawn. */
 - (void)_resizeWebContent
 {
-    NSSize size = [self frame].size;
+    NSSize size = [self _contentRect].size;
     if (IMPL && IMPL->wpeView && size.width > 0 && size.height > 0) {
         wpe_toplevel_resize(wpe_view_get_toplevel(IMPL->wpeView),
                             (int)size.width, (int)size.height);
@@ -2383,7 +2740,7 @@ static BOOL themeIsDark(void)
 - (void)setFrameSize:(NSSize)size
 {
     [super setFrameSize:size];
-    [self _resizeWebContent];
+    [self _layoutScrollers];
 }
 
 /* GNUstep's -setFrame: does not go through -setFrameSize:, and containers
@@ -2391,7 +2748,7 @@ static BOOL themeIsDark(void)
 - (void)setFrame:(NSRect)frame
 {
     [super setFrame:frame];
-    [self _resizeWebContent];
+    [self _layoutScrollers];
 }
 
 /* ---- Input ------------------------------------------------------------
@@ -2486,10 +2843,23 @@ static guint keysymForNSEvent(NSEvent *e)
     return 0;
 }
 
+/* Where an event is on the page: in view coordinates, less where the page
+ * sits beside the scrollers, and kept on the page (a wheel over a scroller
+ * scrolls the page at its edge). */
+- (NSPoint)_pagePointForEvent:(NSEvent *)e
+{
+    NSPoint p = [self convertPoint:[e locationInWindow] fromView:nil];
+    NSRect c = [self _contentRect];
+
+    p.x = MIN(MAX(p.x, NSMinX(c)), NSMaxX(c) - 1.0) - NSMinX(c);
+    p.y = MIN(MAX(p.y, NSMinY(c)), NSMaxY(c) - 1.0) - NSMinY(c);
+    return p;
+}
+
 - (void)_sendPointer:(NSEvent *)e type:(int)type button:(guint)button
 {
     if (!IMPL || !IMPL->wpeView) return;
-    NSPoint p = [self convertPoint:[e locationInWindow] fromView:nil];
+    NSPoint p = [self _pagePointForEvent:e];
     /* WPE asserts press_count is zero for anything but a DOWN event. */
     guint pressCount = (type == WPE_EVENT_POINTER_DOWN) ? (guint)[e clickCount] : 0;
     WPEEvent *ev = wpe_event_pointer_button_new((WPEEventType)type, IMPL->wpeView,
@@ -2510,7 +2880,7 @@ static guint keysymForNSEvent(NSEvent *e)
 - (void)_sendMove:(NSEvent *)e
 {
     if (!IMPL || !IMPL->wpeView) return;
-    NSPoint p = [self convertPoint:[e locationInWindow] fromView:nil];
+    NSPoint p = [self _pagePointForEvent:e];
     WPEEvent *ev = wpe_event_pointer_move_new(WPE_EVENT_POINTER_MOVE, IMPL->wpeView,
         WPE_INPUT_SOURCE_MOUSE, timeFromNSEvent(e), modifiersFromNSEvent(e),
         p.x, p.y, [e deltaX], [e deltaY]);
@@ -2527,7 +2897,7 @@ static guint keysymForNSEvent(NSEvent *e)
 - (void)scrollWheel:(NSEvent *)e
 {
     if (!IMPL || !IMPL->wpeView) return;
-    NSPoint p = [self convertPoint:[e locationInWindow] fromView:nil];
+    NSPoint p = [self _pagePointForEvent:e];
     /* The X11 backend reports a wheel as clicks (one per notch). Sent as
      * clicks rather than as precise pixels, WebKit scrolls by its own line
      * step for the view's size and animates the scroll, as with a wheel in
