@@ -19,6 +19,10 @@
 - (WebView *)_webView;
 @end
 
+@interface WebView (GSWebScrolling)
+- (void)_reinstallScrollScript;
+@end
+
 @implementation WebUserScript
 
 - (id)initWithSource:(NSString *)source
@@ -413,6 +417,8 @@ static void onRuleListRemoved(GObject *src, GAsyncResult *res, gpointer data)
 {
     webkit_user_content_manager_remove_all_scripts(_manager);
     [_scripts removeAllObjects];
+    /* The view's own script (its scrollers) is not the app's to remove. */
+    [_webView _reinstallScrollScript];
 }
 
 - (void)addContentRuleList:(WebContentRuleList *)list
