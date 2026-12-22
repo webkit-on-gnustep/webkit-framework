@@ -851,6 +851,7 @@ static gboolean onAuthenticate(WebKitWebView *v, WebKitAuthenticationRequest *re
 static void onURIChanged(GObject *o, GParamSpec *p, gpointer data)
 {
     (void)p;
+    [(WebView *)data _applyPageBackground];
     if (webkit_web_view_is_loading(WEBKIT_WEB_VIEW(o)))
         return;
     [(WebView *)data _locationChangedWithinPage];
@@ -2238,24 +2239,40 @@ static BOOL themeIsDark(void)
          + 0.0722 * [c blueComponent] < 0.5;
 }
 
-/* Gives WebKit the theme's look for what it draws itself: the background of
- * a page that draws none, dark mode (prefers-color-scheme, and WebKit's own
- * scroll bars and form controls), and overlay or classic scroll bars, as
- * NSScroller's preferred style says. Again whenever the theme changes. */
+/* Where no page is loaded (an empty tab, about:blank) WebKit shows the
+ * theme's document background. A loaded page keeps WebKit's own white
+ * behind it: a page that never asked for dark colors (color-scheme) draws
+ * black text on that white, as in every browser. Pages that do ask get
+ * their dark colors through dark mode below. */
+- (void)_applyPageBackground
+{
+    const char *uri;
+    WebKitColor color = { 1.0, 1.0, 1.0, 1.0 };
+
+    if (!IMPL || !IMPL->webView)
+        return;
+    uri = webkit_web_view_get_uri(IMPL->webView);
+    if (!uri || !*uri || strcmp(uri, "about:blank") == 0) {
+        NSColor *bg = themeDocumentBackground();
+
+        color.red = [bg redComponent];
+        color.green = [bg greenComponent];
+        color.blue = [bg blueComponent];
+    }
+    webkit_web_view_set_background_color(IMPL->webView, &color);
+}
+
+/* Gives WebKit the theme's look for what it draws itself: the background
+ * where no page is loaded, dark mode (prefers-color-scheme, and WebKit's
+ * own scroll bars and form controls), and overlay or classic scroll bars,
+ * as NSScroller's preferred style says. Again whenever the theme changes. */
 - (void)_applyTheme
 {
-    NSColor *bg;
-    WebKitColor color;
     WPESettings *settings;
 
     if (!IMPL || !IMPL->webView)
         return;
-    bg = themeDocumentBackground();
-    color.red = [bg redComponent];
-    color.green = [bg greenComponent];
-    color.blue = [bg blueComponent];
-    color.alpha = 1.0;
-    webkit_web_view_set_background_color(IMPL->webView, &color);
+    [self _applyPageBackground];
 
     settings = IMPL->display ? wpe_display_get_settings(IMPL->display) : NULL;
     if (settings) {
