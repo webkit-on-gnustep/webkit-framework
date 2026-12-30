@@ -1072,20 +1072,21 @@ static void watchDownloads(void)
                      G_CALLBACK(onDownloadStarted), NULL);
 }
 
-/* GStreamer plugins a system adds for WebKit (screen sharing, cameras or
- * sound through its own services) live in Library/WebKit/GStreamer in the
- * GNUstep domains, outside the engine SDK, so an SDK update leaves them
- * alone. GStreamer runs in WebKit's web processes, which inherit this
- * process's environment, so the folders that exist go on
- * GST_PLUGIN_PATH_1_0 (after anything already there) before the first page
- * starts one. The engine's GStreamer keeps its own registry, so a system
- * GStreamer's plugins never mix in.
+/* Media plugins a system adds for WebKit (screen sharing, cameras or sound
+ * through its own services) live in the GNUstep domains, outside the engine
+ * SDK, so an SDK update leaves them alone:
+ *   Library/WebKit/Plugins    plugins for the engine's libav media
+ *                             (wkmedia-plugin.h), found on WKMEDIA_PLUGIN_PATH
+ *   Library/WebKit/GStreamer  GStreamer plugins, for an engine still built
+ *                             with GStreamer, found on GST_PLUGIN_PATH_1_0
+ * Media runs in WebKit's web processes, which inherit this process's
+ * environment, so the folders that exist go on those variables (after
+ * anything already there) before the first page starts one.
  *
  * A domain that holds plugins for more than one architecture (NextBSD's
  * Software.app installs them so, for computers of either kind sharing it)
- * has them in Library/WebKit/GStreamer/<cpu>-<os>: then that folder, this
- * computer's, goes on the path instead, so GStreamer never tries to load
- * the other kind's. */
+ * has them in <folder>/<cpu>-<os>: then that folder, this computer's, goes
+ * on the path instead, so the other kind's are never loaded. */
 #if defined(__x86_64__)
 #define PLUGIN_CPU "x86_64"
 #elif defined(__aarch64__)
@@ -1101,13 +1102,13 @@ static void watchDownloads(void)
 #define PLUGIN_OS "unknown"
 #endif
 
-static void addDomainPluginFolders(void)
+static void addDomainFolders(NSString *subfolder, const char *variable)
 {
     NSArray *libraries = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory,
                                                              NSAllDomainsMask, YES);
     NSFileManager *fm = [NSFileManager defaultManager];
     NSMutableArray *folders = [NSMutableArray array];
-    const char *current = g_getenv("GST_PLUGIN_PATH_1_0");
+    const char *current = g_getenv(variable);
     NSEnumerator *e = [libraries objectEnumerator];
     NSString *library;
     BOOL isDir;
@@ -1115,7 +1116,7 @@ static void addDomainPluginFolders(void)
     if (current != NULL && current[0] != '\0')
         [folders addObject:[NSString stringWithUTF8String:current]];
     while ((library = [e nextObject]) != nil) {
-        NSString *folder = [library stringByAppendingPathComponent:@"WebKit/GStreamer"];
+        NSString *folder = [library stringByAppendingPathComponent:subfolder];
         NSString *mine = [folder stringByAppendingPathComponent:@PLUGIN_CPU "-" PLUGIN_OS];
         if ([fm fileExistsAtPath:mine isDirectory:&isDir] && isDir)
             folder = mine;
@@ -1124,8 +1125,13 @@ static void addDomainPluginFolders(void)
             [folders addObject:folder];
     }
     if ([folders count] > 0)
-        g_setenv("GST_PLUGIN_PATH_1_0",
-                 [[folders componentsJoinedByString:@":"] fileSystemRepresentation], TRUE);
+        g_setenv(variable, [[folders componentsJoinedByString:@":"] fileSystemRepresentation], TRUE);
+}
+
+static void addDomainPluginFolders(void)
+{
+    addDomainFolders(@"WebKit/Plugins", "WKMEDIA_PLUGIN_PATH");
+    addDomainFolders(@"WebKit/GStreamer", "GST_PLUGIN_PATH_1_0");
 }
 
 /* Web pages have their own clipboard in WPE, which nothing else on the desktop
